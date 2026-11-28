@@ -83,10 +83,6 @@ class _MessageSegment(NamedTuple):
 class ViberWindow:
     """Высокоуровневые действия с окном Viber."""
 
-    # Направления скролла (дублируются из конфига для удобства вызова)
-    SCROLL_UP = cfg.SCROLL_UP
-    SCROLL_DOWN = cfg.SCROLL_DOWN
-
     def __init__(self, title: str = cfg.WINDOW_TITLE) -> None:
         self.title = title
 
@@ -301,7 +297,8 @@ class ViberWindow:
     # ------------------------------------------------------------------
 
     def scroll_messages(self, direction: int, amount: int = cfg.SCROLL_AMOUNT) -> None:
-        """Прокрутить ленту сообщений вверх/вниз (колёсико над лентой)."""
+        """Прокрутить ленту сообщений вверх/вниз (колёсико над лентой).
+        direction: 1 — прокрутить вверх, -1 — вниз."""
         self._scroll(cfg.MESSAGES_SCROLL_POINT, direction, amount)
 
     def scroll_messages_to_bottom(self) -> None:
@@ -425,6 +422,10 @@ class ViberWindow:
     def _scan_message_segments(self) -> Tuple[List[_MessageSegment], tuple]:
         """Просканировать ленту по двум вертикальным линиям (см. план).
 
+        Линия чужих сообщений выбирается по результату _anoth_scan_x: для
+        группового чата (слева аватарки, белых пикселей в полосе 0..
+        ANOTH_MESS_SCAN_X мало) берётся ANOTH_MESSGR_SCAN_X.
+
         Returns:
             (отрезки-пузыри, сигнатура страницы). Отрезки отсортированы снизу
             вверх; сигнатура нужна, чтобы понять, изменилась ли лента после
@@ -434,7 +435,12 @@ class ViberWindow:
         segments: List[_MessageSegment] = []
         signature = []
 
-        for offset, is_mine in ((cfg.ANOTH_MESS_SCAN_X, False), (cfg.MY_MESS_SCAN_X, True)):
+        # Частный случай: в групповом чате слева от чужих пузырей стоят
+        # аватарки, поэтому в полосе 0..ANOTH_MESS_SCAN_X почти нет белых
+        # пикселей — тогда сканируем чужие сообщения по ANOTH_MESSGR_SCAN_X.
+        anoth_scan_x = self._anoth_scan_x(ax, ay, ah)
+
+        for offset, is_mine in ((anoth_scan_x, False), (cfg.MY_MESS_SCAN_X, True)):
             x = ax + offset
             colors = ScreenAnalyzer.get_pixels_colors_in_region(x, ay, 1, ah)
             signature.append(tuple(colors))
@@ -477,6 +483,40 @@ class ViberWindow:
 
         segments.sort(key=lambda seg: seg.top, reverse=True)  # снизу вверх
         return segments, tuple(signature)
+
+    @staticmethod
+    def _anoth_scan_x(ax: int, ay: int, ah: int) -> int:
+        """Линия сканирования чужих сообщений для текущей страницы.
+
+        Считает белые пиксели в левой полосе (0..ANOTH_MESS_SCAN_X от края
+        MESSAGES_LIST_ZONE на всю высоту ленты). Если их меньше порога
+        ANOTH_MESS_WHITE_MIN_PIXELS — чужие пузыри сдвинуты вправо (слева
+        аватарки, т.е. это групповой чат) и линия берётся по
+        ANOTH_MESSGR_SCAN_X, иначе — обычная ANOTH_MESS_SCAN_X.
+
+        Args:
+            ax, ay, ah: левый верхний угол и высота MESSAGES_LIST_ZONE
+                в координатах экрана.
+
+        Returns:
+            X линии сканирования чужих сообщений (в координатах окна ленты).
+        """
+        white = ScreenAnalyzer.count_color_pixels_in_region(
+            ax,
+            ay,
+            cfg.ANOTH_MESS_SCAN_X,
+            ah,
+            cfg.BACKGROUND_ANOTH_MESS,
+            cfg.ANOTH_MESS_WHITE_TOLERANCE,
+        )
+        is_group = white < cfg.ANOTH_MESS_WHITE_MIN_PIXELS
+        logger.info(
+            "Лента: белых пикселей в полосе 0..%d = %d (порог %d) -> %s",
+            cfg.ANOTH_MESS_SCAN_X, white, cfg.ANOTH_MESS_WHITE_MIN_PIXELS,
+            "групповой чат, сканируем по ANOTH_MESSGR_SCAN_X" if is_group
+            else "личный чат, сканируем по ANOTH_MESS_SCAN_X",
+        )
+        return cfg.ANOTH_MESSGR_SCAN_X if is_group else cfg.ANOTH_MESS_SCAN_X
 
     def _read_message_time(self, seg: _MessageSegment) -> datetime | None:
         """Распознать время сообщения (часы:минуты) в правом нижнем углу его прямоугольника.
@@ -697,7 +737,7 @@ class ViberWindow:
                 if not min_h <= y1 - y0 <= max_h:
                     continue
                 # строка для границ по оси X: Y клика + 10, иначе середина меню
-                row = cy + cfg.MESSAGE_OFFSET_MENU_SCAN_X
+                                                    #row = cy + cfg.MESSAGE_OFFSET_MENU_SCAN_X
                 bounds = row_bounds(col, y0 + 15)  #row_bounds(col, row) or row_bounds(col, y0 + 3)
                 if bounds is None:
                     continue

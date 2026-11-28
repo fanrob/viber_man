@@ -171,6 +171,7 @@ def main() -> None:
             for chat in unread:
                 process_chat(viber, conn, chat)
                 #viber.scroll_chats(ViberWindow.SCROLL_DOWN, CHAT_SCROLL_AMOUNT)
+            viber.scroll_messages(cfg.SCROLL_UP)
         except KeyboardInterrupt:
             print("Выход.")
             conn.close()
