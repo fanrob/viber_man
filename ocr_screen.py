@@ -23,12 +23,15 @@ import pyperclip
 import pytesseract
 from PIL import Image
 
+DEBUG_SAVE_REGION = False  # сохранять снимки распознаваемых областей в region_*.png (отладка OCR)
+
+
+
 TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-#TESSERACT_PATH = r"C:\Users\56\AppData\Local\Tesseract-OCR\tesseract.exe"
+TESSERACT_PATH2 = r"C:\Users\56\AppData\Local\Tesseract-OCR\tesseract.exe"
 OUTPUT_FILE = Path(__file__).with_name("output.txt")
 INTERVAL = 5  # секунд
 LANG = "rus+eng"
-DEBUG_SAVE_REGION = True  # сохранять снимки распознаваемых областей в region_*.png (отладка OCR)
 
 SCROLL_UP = 1
 SCROLL_DOWN = -1
@@ -36,13 +39,17 @@ SCROLL_DOWN = -1
 
 def _ensure_tesseract() -> None:
     """Проверить наличие Tesseract и настроить путь к нему (лениво, при OCR)."""
-    if not Path(TESSERACT_PATH).exists():
+    k = None
+    if Path(TESSERACT_PATH).exists():
+        k = TESSERACT_PATH
+    if Path(TESSERACT_PATH2).exists():
+        k = TESSERACT_PATH2
+    if k is None:
         raise FileNotFoundError(
-            f"Tesseract не найден по пути: {TESSERACT_PATH}\n"
-            "Проверьте, что приложение установлено в C:\\Users\\56\\AppData\\Local\\Tesseract-OCR"
+            f"Tesseract не найден\n"
+            "Проверьте, что приложение установлено в C:\\Users\\56\\AppData\\Local\\Tesseract-OCR или C:\\Program Files\\Tesseract-OCR"
         )
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
-
+    pytesseract.pytesseract.tesseract_cmd = k
 
 class ScreenAnalyzer:
     """Класс для захвата экрана, OCR и анализа пикселей."""
