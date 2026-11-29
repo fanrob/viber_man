@@ -23,6 +23,8 @@ import pyperclip
 import pytesseract
 from PIL import Image
 
+from retry import retry_forever
+
 DEBUG_SAVE_REGION = False  # сохранять снимки распознаваемых областей в region_*.png (отладка OCR)
 
 
@@ -55,6 +57,7 @@ class ScreenAnalyzer:
     """Класс для захвата экрана, OCR и анализа пикселей."""
 
     @staticmethod
+    @retry_forever
     def capture_screen() -> Image.Image:
         """Снимок всего экрана (все мониторы складываются в одно изображение)."""
         with mss.mss() as sct:
@@ -63,6 +66,7 @@ class ScreenAnalyzer:
             return Image.frombytes("RGB", shot.size, shot.rgb)
 
     @staticmethod
+    @retry_forever
     def capture_region(x: int, y: int, width: int, height: int) -> Image.Image:
         """Снимок прямоугольной области экрана по координатам x, y, width, height."""
         with mss.mss() as sct:
@@ -79,6 +83,7 @@ class ScreenAnalyzer:
             return img
 
     @staticmethod
+    @retry_forever
     def get_text_in_region(x: int, y: int, width: int, height: int, lang: str = LANG) -> str:
         """Получить текст из области экрана по координатам."""
         #для отладки можно сохранить снимок области в файл:
@@ -91,6 +96,7 @@ class ScreenAnalyzer:
         return text.strip()
 
     @staticmethod
+    @retry_forever
     def get_string_from_region(x: int, y: int, width: int, height: int, lang: str = LANG) -> str:
         _ensure_tesseract()
         image = ScreenAnalyzer.capture_region(x, y, width, height)
@@ -100,6 +106,7 @@ class ScreenAnalyzer:
         return text
 
     @staticmethod
+    @retry_forever
     def get_pixels_colors_in_region(
         x: int,
         y: int,
@@ -136,6 +143,7 @@ class ScreenAnalyzer:
         return all(abs(pixel[i] - target_color[i]) <= tolerance for i in range(3))
 
     @staticmethod
+    @retry_forever
     def count_color_pixels_in_region(
         x: int,
         y: int,
@@ -155,6 +163,7 @@ class ScreenAnalyzer:
         )
 
     @staticmethod
+    @retry_forever
     def has_color_in_region(
         x: int,
         y: int,
@@ -171,6 +180,7 @@ class ScreenAnalyzer:
         return count >= min_pixels
 
     @staticmethod
+    @retry_forever
     def get_first_non_color_y_in_region(
         x: int,
         y: int,
@@ -362,6 +372,7 @@ class ScreenAnalyzer:
         return x0, x1
 
     @staticmethod
+    @retry_forever
     def click_in_place(x: int, y: int, button: str = "left", clicks: int = 1, interval: float = 0.0) -> None:
         """Кликнуть левой/правой кнопкой мыши в указанное место."""
         ScreenAnalyzer.move_mouse_to(x,y,duration=0.2)
@@ -372,11 +383,13 @@ class ScreenAnalyzer:
 
 
     @staticmethod
+    @retry_forever
     def move_mouse_to(x: int, y: int, duration: float = 0.0) -> None:
         """Переместить мышь в указанное место за duration секунд."""
         pyautogui.moveTo(x=x, y=y, duration=duration)
 
     @staticmethod
+    @retry_forever
     def type_text(text: str, interval: float = 0.0) -> None:
         """Имитировать ввод текста с клавиатуры (только ASCII-символы)."""
         if not text:
@@ -384,6 +397,7 @@ class ScreenAnalyzer:
         pyautogui.typewrite(text, interval=interval)
 
     @staticmethod
+    @retry_forever
     def type_text_clipboard(text: str) -> None:
         """Ввести текст через буфер обмена (Ctrl+V) — поддерживает кириллицу."""
         if not text:
@@ -392,16 +406,19 @@ class ScreenAnalyzer:
         pyautogui.hotkey("ctrl", "v")
 
     @staticmethod
+    @retry_forever
     def get_clipboard_text() -> str:
         """Прочитать текстовый содержимое буфера обмена ("" если буфер пуст/не текст)."""
         return pyperclip.paste() or ""
 
     @staticmethod
+    @retry_forever
     def set_clipboard_text(text: str) -> None:
         """Положить текст в буфер обмена (без ввода с клавиатуры)."""
         pyperclip.copy(text)
 
     @staticmethod
+    @retry_forever
     def press_key(key: str) -> None:
         """Нажать клавишу (например, 'enter') или комбинацию (например, 'ctrl+c')."""
         if "+" in key:
@@ -416,19 +433,29 @@ class ScreenAnalyzer:
         direction: 1 — прокрутить вверх, -1 — вниз. amount — щелчки колёсика.
         """
         if direction not in (SCROLL_UP, SCROLL_DOWN):
+            # ошибка параметров (программная), не временный сбой экрана —
+            # не повторяем, иначе вызов завис бы навсегда
             raise ValueError(
                 f"direction должен быть {SCROLL_UP} (вверх) или {SCROLL_DOWN} (вниз), получено: {direction}"
             )
+        ScreenAnalyzer._do_scroll(x, y, direction, amount)
+
+    @staticmethod
+    @retry_forever
+    def _do_scroll(x: int, y: int, direction: int, amount: int) -> None:
+        """Колёсико над точкой (x, y) — повторяется до успеха (см. retry)."""
         pyautogui.moveTo(x, y)
         pyautogui.scroll(direction * amount)
 
     @staticmethod
+    @retry_forever
     def find_window(title: str):
         """Найти окно по заголовку. Вернуть объект окна или None."""
         windows = pyautogui.getWindowsWithTitle(title)
         return windows[0] if windows else None
 
     @staticmethod
+    @retry_forever
     def activate_window(window) -> None:
         """Активировать окно: развернуть, если свёрнуто, и вывести на передний план."""
         if window.isMinimized:
@@ -440,6 +467,7 @@ class ScreenAnalyzer:
             pyautogui.click(window.left + window.width // 2, window.top + 10)
 
     @staticmethod
+    @retry_forever
     def ocr_image(image: Image.Image) -> str:
         _ensure_tesseract()
         text = pytesseract.image_to_string(image, lang=LANG)

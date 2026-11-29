@@ -37,14 +37,12 @@ import pytesseract
 
 import viber_config as cfg
 from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract
+from retry import retry_forever
 from viber_config import CHAT_LIST_HOLIDAY_FIELD, CORRECTION_X, CORRECTION_Y, MESSAGES_SCROLL_BUTTON_ZONE, NEW_MESSAGES_ZONE, Point
 
 import logging
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(created)f [%(levelname)s] %(name)s: %(message)s",
-)
+# настройка логов (время по Минску, см. retry.py) выполняется при импорте retry
 logger = logging.getLogger(__name__)
 
 class ViberWindowError(RuntimeError):
@@ -90,12 +88,14 @@ class ViberWindow:
     # Окно
     # ------------------------------------------------------------------
 
+    @retry_forever
     def activate(self) -> None:
         """Вывести окно Viber на передний план (развернув, если свёрнуто)."""
         window = self._window()
         ScreenAnalyzer.activate_window(window)
         time.sleep(cfg.WINDOW_ACTIVATE_DELAY)
 
+    @retry_forever
     def _window(self):
         """Найти окно Viber (и развернуть, если свёрнуто)."""
         window = ScreenAnalyzer.find_window(self.title)
@@ -109,11 +109,13 @@ class ViberWindow:
             time.sleep(cfg.WINDOW_ACTIVATE_DELAY)
         return window
 
+    @retry_forever
     def _window_rect(self) -> Tuple[int, int, int, int]:
         """Прямоугольник окна: (left, top, width, height) в координатах экрана."""
         window = self._window()
         return window.left, window.top, window.width, window.height
 
+    @retry_forever
     def _absolute_zone(self, zone: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
         """Перевести зону из координат окна в координаты экрана."""
         left, top, _, _ = self._window_rect()
@@ -121,12 +123,14 @@ class ViberWindow:
         #корректировка в 30 для строки заголовка окна
         return left + CORRECTION_X + x, top + CORRECTION_Y + y, width, height
 
+    @retry_forever
     def _abs_pnt(self, point: Point) -> Point:
         """Перевести точку из координат окна в координаты экрана."""
         left, top, _, _ = self._window_rect()
         #корректировка в 30 для строки заголовка окна
         return left + CORRECTION_X + point[0], top + CORRECTION_Y + point[1]
 
+    @retry_forever
     def close_holiday(self):
         #проверяем что есть полоска с днюхой и кликаем по закрытию
         color_matches = ScreenAnalyzer.has_color_in_region(
@@ -145,6 +149,7 @@ class ViberWindow:
     # 1. Новые сообщения
     # ------------------------------------------------------------------
 
+    @retry_forever
     def has_new_messages(self) -> bool:
         """Проверить, есть ли новые сообщения (пиксели цвета бейджа в зоне)."""
         x, y, width, height = self._absolute_zone(cfg.FULL_NEW_MESSAGES_ZONE)
@@ -158,6 +163,7 @@ class ViberWindow:
             cfg.NEW_MESSAGE_MIN_PIXELS,
         )
 
+    @retry_forever
     def check_has_new_messages(self, position: Point) -> bool:
         """Проверить, есть ли новые сообщения в указанной зоне. 
             На вход подаётся координата левого верхнего угла строки чата (относительно окна Viber)."""
@@ -188,6 +194,7 @@ class ViberWindow:
     # 2. Список чатов
     # ------------------------------------------------------------------
 
+    @retry_forever
     def get_chat_list(self) -> List[ChatEntry]:
         """Получить список чатов на текущем экране.
         Возвращает список имён чатов (распознанных или скопированных), сверху вниз.
@@ -244,6 +251,7 @@ class ViberWindow:
         """
         return None  # TODO: перебрать get_chat_list() и сравнить имена
 
+    @retry_forever
     def get_opened_chat_name(self) -> str:
         """Имя открытого чата (заголовок переписки).
 
@@ -268,10 +276,12 @@ class ViberWindow:
     # 3. Скролл списка чатов
     # ------------------------------------------------------------------
 
+    @retry_forever
     def scroll_chats(self, direction: int, amount: int = cfg.SCROLL_AMOUNT) -> None:
         """Прокрутить список чатов вверх/вниз (колёсико над списком чатов)."""
         self._scroll(cfg.CHATS_SCROLL_POINT, direction, amount)
 
+    @retry_forever
     def scroll_chats_to_up(self):
         #проверить, что кнопка вверх списка чатов видна (т.е. список не прокручен до верха)
         x, y, width, height = self._absolute_zone(cfg.BUTTON_UP_ZONE)
@@ -296,11 +306,13 @@ class ViberWindow:
     # 4. Скролл ленты сообщений
     # ------------------------------------------------------------------
 
+    @retry_forever
     def scroll_messages(self, direction: int, amount: int = cfg.SCROLL_AMOUNT) -> None:
         """Прокрутить ленту сообщений вверх/вниз (колёсико над лентой).
         direction: 1 — прокрутить вверх, -1 — вниз."""
         self._scroll(cfg.MESSAGES_SCROLL_POINT, direction, amount)
 
+    @retry_forever
     def scroll_messages_to_bottom(self) -> None:
         """Поставить ленту в самый конец нажатием кнопки «вниз до конца»."""
 
@@ -317,6 +329,7 @@ class ViberWindow:
     # 5. Текст сообщений
     # ------------------------------------------------------------------
 
+    @retry_forever
     def get_messages(self, since: datetime | None = None, num_mess: int = 4) -> List[Message]:
         """Сообщения открытого чата, от старых к новым.
 
@@ -419,6 +432,7 @@ class ViberWindow:
     # 5. Внутренности чтения ленты: сканирование, время, копирование
     # ------------------------------------------------------------------
 
+    @retry_forever
     def _scan_message_segments(self) -> Tuple[List[_MessageSegment], tuple]:
         """Просканировать ленту по двум вертикальным линиям (см. план).
 
@@ -485,6 +499,7 @@ class ViberWindow:
         return segments, tuple(signature)
 
     @staticmethod
+    @retry_forever
     def _anoth_scan_x(ax: int, ay: int, ah: int) -> int:
         """Линия сканирования чужих сообщений для текущей страницы.
 
@@ -518,6 +533,7 @@ class ViberWindow:
         )
         return cfg.ANOTH_MESSGR_SCAN_X if is_group else cfg.ANOTH_MESS_SCAN_X
 
+    @retry_forever
     def _read_message_time(self, seg: _MessageSegment) -> datetime | None:
         """Распознать время сообщения (часы:минуты) в правом нижнем углу его прямоугольника.
 
@@ -629,6 +645,7 @@ class ViberWindow:
 
         return datetime(day.year, day.month, day.day, hour, minute)
 
+    @retry_forever
     def _find_button_copy(self, click_x: int, click_y: int,
                           is_mine: bool) -> Tuple[int, int, int, int] | None:
         """Найти пункт «Скопировать сообщение» в уже открытом контекстном меню.
@@ -818,6 +835,7 @@ class ViberWindow:
                     return i
         return None
 
+    @retry_forever
     def _copy_message_text(self, seg: _MessageSegment) -> str:
         """Скопировать сообщение: правый клик -> пункт меню -> результат.
 
@@ -874,6 +892,7 @@ class ViberWindow:
             logger.warning("Не удалось скопировать %r в точке (%d, %d)", item_text, x, y)
         return text
 
+    @retry_forever
     def _save_file_via_dialog(self) -> str:
         """Сохранить файл через окно Windows, вызванное пунктом «Сохранить как».
 
@@ -898,6 +917,7 @@ class ViberWindow:
         self._confirm_save_replace()              # вдруг файл уже существует
         return self._resolve_saved_file(file_name)
 
+    @retry_forever
     def _confirm_save_replace(self) -> None:
         """Подтвердить замену, если файл с таким именем уже существует.
 
@@ -961,6 +981,7 @@ class ViberWindow:
         logger.info("Файл сохранён: %s", result)
         return result
 
+    @retry_forever
     def _find_downloaded_file(self, clicked_at: float) -> str:
         """Найти файл, скачанный пунктом «Загрузить», в папке SAVE_FOLDER.
 
@@ -993,6 +1014,7 @@ class ViberWindow:
     # 6. Отправка сообщения
     # ------------------------------------------------------------------
 
+    @retry_forever
     def send_message(self, text: str) -> None:
         """Отправить текст в поле ввода открытого чата.
 
@@ -1078,6 +1100,7 @@ class ViberWindow:
     # Приватные помощники
     # ------------------------------------------------------------------
 
+    @retry_forever
     def _scroll(self, point: Point, direction: int, amount: int) -> None:
         """Прокрутить колёсиком над точкой окна и дать списку перерисоваться."""
         logger.info("Прокрутка списка чатов...")

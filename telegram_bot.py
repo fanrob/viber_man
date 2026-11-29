@@ -24,10 +24,15 @@ import urllib.request
 from pathlib import Path
 
 from ocr_screen import ScreenAnalyzer
+from retry import retry_forever
 from viber_window import ChatEntry, ViberWindow
 import viber_config as cfg
 
 from tokens import TELEGRAM_TOKEN,TELEGRAM_CHAT_ID
+
+import logging
+
+logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Настройки
 # ---------------------------------------------------------------------------
@@ -107,6 +112,7 @@ def send_telegram(text: str) -> None:
 # Viber
 # ---------------------------------------------------------------------------
 
+@retry_forever
 def open_chat(viber: ViberWindow, chat: ChatEntry) -> None:
     """Открыть чат по позиции, полученной из get_chat_list()."""
     # position — левый верхний угол зоны имени чата; кликаем в её центр
@@ -176,8 +182,8 @@ def main() -> None:
             print("Выход.")
             conn.close()
             return
-        #except Exception as exc:  # чтобы цикл не упал из-за разовой ошибки
-        #    print(f"Ошибка цикла: {exc}")
+        except Exception as exc:  # чтобы цикл не упал: логируем и повторяем итерацию
+            logger.error("main — итерация прервана: %s: %s", type(exc).__name__, exc)
 
         time.sleep(POLL_INTERVAL)
 
