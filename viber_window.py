@@ -1086,15 +1086,26 @@ class ViberWindow:
         return False  # TODO: find_chat() + клик по позиции строки
 
     def click_chat_at(self, position: Point) -> bool:
-        """Кликнуть по строке чата в указанной позиции.
+        """Кликнуть по строке чата в указанной позиции, чтобы открыть его.
 
         Args:
-            position: центр строки чата в координатах окна.
+            position: левый верхний угол строки чата в координатах окна
+                (как в ChatEntry.position).
 
         Returns:
             True, если позиция внутри зоны списка чатов и клик выполнен.
         """
-        return False  # TODO: проверить, что позиция внутри CHAT_LIST_ZONE, и кликнуть
+        x0, y0, w, h = cfg.CHAT_LIST_ZONE
+        if not (x0 <= position[0] < x0 + w and y0 <= position[1] < y0 + h):
+            logger.warning("Позиция %s вне зоны списка чатов — клика не было",
+                           position)
+            return False
+        # position — левый верхний угол заголовка; кликаем в его центр
+        x = position[0] + cfg.CHAT_HEADER_COORD[2] // 2
+        y = position[1] + cfg.CHAT_HEADER_COORD[3] // 2
+        ScreenAnalyzer.click_in_place(*self._abs_pnt((x, y)))
+        time.sleep(cfg.CHAT_OPEN_DELAY)
+        return True
 
     # ------------------------------------------------------------------
     # Приватные помощники
