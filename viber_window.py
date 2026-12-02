@@ -1251,7 +1251,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     
-    TEST = 3
+    TEST = 4
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
@@ -1308,3 +1308,7 @@ if __name__ == "__main__":
         for msg in messages:
             print(f"{msg.time} {'(мое)' if msg.is_mine else '(чужое)'}: {msg.text}")
 
+    if TEST == 4:   #тест поиска нужного чата и отправка текста
+        viber = ViberWindow()
+        viber.activate()
+        viber.find_and_open_chat("👨🔧Р̳е̳м̳о̳н̳т̳🚚 ⒷⓉⒸ🛠")
