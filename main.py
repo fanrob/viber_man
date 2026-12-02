@@ -11,6 +11,11 @@ import logging
 viber = viber_window.ViberWindow()
 logger = logging.getLogger(__name__)
 
+# Экраном Viber одновременно управляет только один поток: главный цикл
+# (чтение входящих) и поток outbox (отправка ответов) иначе начнут
+# двигать мышь/клавиатуру друг другу под рукой.
+ui_lock = threading.Lock()
+
 #TODO: в главном цикле сделать проверку на окно обновлений. Если появилось, то нажать "да" и ждать пока обновится
 #В идеале, после обновления сделать расширенный скан окна, с корректировкой констант расположения элементов
 
@@ -20,21 +25,23 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def deliver_to_viber(message: dict) -> bool:
-    """Отправить ответ мастера в чат Viber по адресату message['peer'].
+    """Отправить ответ мастера в нужный чат Viber (ищем по имени, peer).
 
-    ЗАГЛУШКА: отправка в правильный чат пока не работает — нужно найти чат
-    в списке, открыть его, ввести display_text и отправить (см. план в
-    комментарии внизу файла). Доработаем позже.
+    Чат ищется в левой панели по имени (peer) с листанием списка страницами;
+    если не найден — в лог пишется предупреждение, сообщение вернётся в
+    очередь (см. ack_failed ниже).
 
     Returns:
         True — сообщение доставлено клиенту.
     """
-    logger.warning(
-        "ЗАГЛУШКА: сообщение outbox_id=%s для %r не отправлено в Viber: %r",
-        message.get("outbox_id"), message.get("peer"),
-        message.get("display_text") or message.get("text"),
-    )
-    return False
+    peer = (message.get("peer") or "").strip()
+    text = message.get("display_text") or message.get("text") or ""
+    if not peer:
+        logger.error("deliver_to_viber: нет адресата (peer) у outbox_id=%s",
+                     message.get("outbox_id"))
+        return False
+    with ui_lock:  # экраном Viber одновременно управляет один поток
+        return viber.send_text_to_chat(peer, text)
 
 
 def outbox_poll_loop() -> None:
@@ -67,7 +74,7 @@ def outbox_poll_loop() -> None:
                 # пометит failed — мастер увидит «не доставлено»
                 server_client.ack_failed(
                     message["outbox_id"],
-                    "заглушка: отправка в чат Viber не реализована",
+                    "не удалось доставить в чат Viber (чат не найден или ошибка ввода)",
                 )
         # пустой ответ — fetch уже подождал wait секунд, повторяем сразу
 
@@ -79,44 +86,51 @@ if __name__ == "__main__":
     threading.Thread(target=outbox_poll_loop, daemon=True).start()
 
     while True:
-        # приводим окно к базовому состоянию
-        viber.activate()
-        viber.scroll_chats_to_up()
-        viber.close_holiday()
-        logger.info("Проверка новых сообщений...")
-        if viber.has_new_messages():
-            logger.info("Новые сообщения обнаружены.")
-            lines = viber.get_chat_list()   #получаем список чатов на экране вместе с фиолетовыми кружками
+        # сообщения, прочитанные с экрана; отправка на сервер — вне ui_lock,
+        # чтобы не блокировать поток outbox на время HTTP-запроса
+        to_send = []
+        with ui_lock:
+            # приводим окно к базовому состоянию
+            viber.activate()
+            viber.scroll_chats_to_up()
+            viber.close_holiday()
+            logger.info("Проверка новых сообщений...")
+            if viber.has_new_messages():
+                logger.info("Новые сообщения обнаружены.")
+                lines = viber.get_chat_list()   #получаем список чатов на экране вместе с фиолетовыми кружками
 
-            for line in lines:
-                if line.has_new_message:
-                    #проверяем, что имя чата корректно и узнаем точное имя чата
-                    viber.click_chat_at(line.position)
+                for line in lines:
+                    if line.has_new_message:
+                        #проверяем, что имя чата корректно и узнаем точное имя чата
+                        viber.click_chat_at(line.position)
 
-                    cchat_name = viber.get_opened_chat_name()       #точное имя чата, которое будем писать в БД
-                    logger.info(f"Найден чат с новым сообщением: {line.name}")
-                    logger.info(f"Открыт чат: {cchat_name}")
-                    viber.scroll_messages_to_bottom()
-                    #TODO: тут будет сначала получение даты-времени последнего сообщения из БД, а потом получение сообщений с момента последнего сообщения
-                    new_messages = viber.get_messages(datetime.datetime.now() - datetime.timedelta(minutes=3600))
+                        cchat_name = viber.get_opened_chat_name()       #точное имя чата, которое будем писать в БД
+                        logger.info(f"Найден чат с новым сообщением: {line.name}")
+                        logger.info(f"Открыт чат: {cchat_name}")
+                        viber.scroll_messages_to_bottom()
+                        #TODO: тут будет сначала получение даты-времени последнего сообщения из БД, а потом получение сообщений с момента последнего сообщения
+                        new_messages = viber.get_messages(datetime.datetime.now() - datetime.timedelta(minutes=3600))
 
-                    for message in new_messages:
-                        logger.info(f"Новое сообщение: {message}")
-                        if message.is_mine:
-                            continue  # это ответ отсюда, а не реплика клиента
-                        if not message.text.strip():
-                            # TODO: картинки/файлы через этот API пока не передаются
-                            logger.warning("Пустое сообщение (файл/картинка?) — пропускаем")
-                            continue
-                        # отправляем реплику клиента на сервер (заявка создастся сама);
-                        # peer — имя чата, позже заменим на viber_id
-                        server_client.send_incoming(
-                            peer=cchat_name,
-                            text=message.text,
-                            client_name=cchat_name,
-                            msg_id=server_client.make_msg_id(
-                                cchat_name, message.text, message.time),
-                        )
+                        for message in new_messages:
+                            logger.info(f"Новое сообщение: {message}")
+                            if message.is_mine:
+                                continue  # это ответ отсюда, а не реплика клиента
+                            if not message.text.strip():
+                                # TODO: картинки/файлы через этот API пока не передаются
+                                logger.warning("Пустое сообщение (файл/картинка?) — пропускаем")
+                                continue
+                            to_send.append((cchat_name, message))
+
+        # отправляем прочитанные реплики клиента на сервер (заявка создастся
+        # сама); peer — имя чата, позже заменим на viber_id
+        for cchat_name, message in to_send:
+            server_client.send_incoming(
+                peer=cchat_name,
+                text=message.text,
+                client_name=cchat_name,
+                msg_id=server_client.make_msg_id(
+                    cchat_name, message.text, message.time),
+            )
 
 
 
