@@ -78,6 +78,53 @@ class _MessageSegment(NamedTuple):
     is_mine: bool   # True — моё сообщение, False — сообщение собеседника
 
 
+def _levenshtein(a: str, b: str) -> int:
+    """Расстояние Левенштейна между строками (замена/вставка/удаление символа)."""
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def names_match(candidate: str, wanted: str,
+                max_errors: int = cfg.CHAT_NAME_MAX_ERRORS) -> bool:
+    """Совпадает ли имя чата из списка (OCR) с искомым: полное или частичное.
+
+    Полное — строки равны (регистр и лишние пробелы не важны) либо расстояние
+    Левенштейна не больше max_errors (ошибки OCR: замена, вставка, выпадение
+    символа). Частичное — короткое имя содержится в длинном (OCR мог прочитать
+    не всё имя), в том числе с ошибками: окно той же длины скользит по
+    длинной строке и считаются несовпадающие символы.
+
+    Строки короче max_errors сравниваются только точно — иначе любое окно
+    «подошло бы» и поиск ловил бы случайные чаты.
+    """
+    a = " ".join((candidate or "").lower().split())
+    b = " ".join((wanted or "").lower().split())
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) <= max_errors:
+        return False
+    if shorter in longer:
+        return True
+    # частичное совпадение с ошибками: окно скользит по длинной строке
+    for i in range(len(longer) - len(shorter) + 1):
+        window = longer[i:i + len(shorter)]
+        mismatches = sum(1 for x, y in zip(window, shorter) if x != y)
+        if mismatches <= max_errors:
+            return True
+    # полное совпадение с опечатками (вставки/выпадения символов)
+    return _levenshtein(a, b) <= max_errors
+
+
 class ViberWindow:
     """Высокоуровневые действия с окном Viber."""
 
@@ -239,17 +286,94 @@ class ViberWindow:
             cury += cfg.CHAT_RECORD_HEIGHT  # переходим к следующей строке чата
         return chat_list
 
-    def find_chat(self, name: str) -> ChatEntry | None:
-        """Найти чат с указанным именем среди видимых на экране.
+    def find_chat(self, name: str,
+                  lines: List[ChatEntry] | None = None) -> ChatEntry | None:
+        """Найти чат с указанным именем среди видимых на экране и открыть его.
+
+        Имена из OCR сверяются с искомым через names_match (полное или
+        частичное совпадение с допуском CHAT_NAME_MAX_ERRORS ошибочных
+        символов). При совпадении кликаем по строке, копируем точное имя
+        открытого чата (get_opened_chat_name) и убеждаемся, что это искомый
+        чат — OCR в списке мог совпасть ошибочно; если не совпало —
+        продолжаем перебор строк.
 
         Args:
-            name: имя чата (точное или частичное совпадение — решить при реализации).
+            name: искомое имя чата.
+            lines: уже полученный список чатов (чтобы не распознавать страницу
+                дважды); None — получить через get_chat_list().
 
         Returns:
-            Найденный чат или None, если на экране его нет (тогда нужно
-            прокрутить список и повторить поиск).
+            Найденный чат (уже открыт) или None, если на экране его нет.
         """
-        return None  # TODO: перебрать get_chat_list() и сравнить имена
+        if lines is None:
+            lines = self.get_chat_list()
+        tried: set = set()
+        for line in lines:
+            if line.name in tried or not names_match(line.name, name):
+                continue
+            tried.add(line.name)
+            # TODO: после прокрутки колесиком строка чата может съехать на
+            # несколько пикселей вверх/вниз — клик по line.position может
+            # прийтись не в ту строку; понадобится уточнение позиции
+            # (например, скан строки на искомый текст перед кликом)
+            if not self.click_chat_at(line.position):
+                continue
+            # TODO: при открытии чата ради проверки имени можем случайно
+            # отметить прочитанным новое сообщение в этом чате — игнорируем
+            opened = self.get_opened_chat_name()
+            if names_match(opened, name):
+                logger.info("find_chat: чат %r найден и открыт", opened)
+                return line
+            logger.info("find_chat: открыт чат %r не совпал с %r — ищем дальше",
+                        opened, name)
+        return None
+
+    def find_and_open_chat(self, name: str) -> bool:
+        """Найти чат с именем в списке, листая его страницами, и открыть.
+
+        Алгоритм: список прокручивается в самый верх кнопкой интерфейса,
+        каждая «страница» сверяется через find_chat; если чат не найден —
+        страница листается колесиком (CHAT_SEARCH_SCROLL_AMOUNT) и поиск
+        продолжается. Поиск прекращается, когда страница перестаёт
+        меняться (конец списка) либо после CHAT_SEARCH_MAX_PAGES страниц.
+
+        Returns:
+            True — чат найден и открыт; False — чат не найден (пишется в лог).
+        """
+        self.scroll_chats_to_up()
+        prev_signature = None
+        for page in range(cfg.CHAT_SEARCH_MAX_PAGES):
+            lines = self.get_chat_list()
+            signature = tuple(line.name for line in lines)
+            if signature == prev_signature:
+                logger.info("find_and_open_chat: список не изменился — конец ленты")
+                break
+            prev_signature = signature
+
+            if self.find_chat(name, lines=lines) is not None:
+                return True
+
+            self.scroll_chats(cfg.SCROLL_DOWN, cfg.CHAT_SEARCH_SCROLL_AMOUNT)
+        logger.warning("find_and_open_chat: чат %r не найден", name)
+        return False
+
+    def send_text_to_chat(self, name: str, text: str) -> bool:
+        """Найти чат по имени, открыть его и отправить ему текст.
+
+        Отправка — send_message(): клик в область ввода, ввод текста из
+        буфера обмена (Ctrl+V, кириллица работает), Enter.
+
+        Returns:
+            True — чат найден и текст отправлен; False — чат не найден
+            (пишется в лог) либо текст пустой.
+        """
+        if not text.strip():
+            logger.warning("send_text_to_chat: пустой текст для чата %r", name)
+            return False
+        if not self.find_and_open_chat(name):
+            return False  # «чат не найден» уже записан в лог
+        self.send_message(text)
+        return True
 
     @retry_forever
     def get_opened_chat_name(self) -> str:
@@ -1086,15 +1210,30 @@ class ViberWindow:
         return False  # TODO: find_chat() + клик по позиции строки
 
     def click_chat_at(self, position: Point) -> bool:
-        """Кликнуть по строке чата в указанной позиции.
+        """Кликнуть по строке чата в указанной позиции, чтобы открыть его.
 
         Args:
-            position: центр строки чата в координатах окна.
+            position: левый верхний угол заголовка строки чата в координатах
+                окна (как в ChatEntry.position — уже со сдвигом
+                CHAT_HEADER_COORD).
 
         Returns:
             True, если позиция внутри зоны списка чатов и клик выполнен.
         """
-        return False  # TODO: проверить, что позиция внутри CHAT_LIST_ZONE, и кликнуть
+        x0, y0, w, h = cfg.CHAT_LIST_ZONE
+        # границы проверяем по верху СТРОКИ, а не заголовка: у нижних строк
+        # заголовок (сдвиг CHAT_HEADER_COORD[1]) может вылезать за зону
+        row_top = position[1] - cfg.CHAT_HEADER_COORD[1]
+        if not (x0 <= position[0] < x0 + w and y0 <= row_top < y0 + h):
+            logger.warning("Позиция %s (строка с верхом %d) вне зоны списка чатов — клика не было",
+                           position, row_top)
+            return False
+        # кликаем в центр заголовка строки
+        x = position[0] + cfg.CHAT_HEADER_COORD[2] // 2
+        y = position[1] + cfg.CHAT_HEADER_COORD[3] // 2
+        ScreenAnalyzer.click_in_place(*self._abs_pnt((x, y)))
+        time.sleep(cfg.CHAT_OPEN_DELAY)
+        return True
 
     # ------------------------------------------------------------------
     # Приватные помощники
@@ -1112,7 +1251,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     
-    TEST = 3
+    TEST = 4
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
@@ -1169,3 +1308,7 @@ if __name__ == "__main__":
         for msg in messages:
             print(f"{msg.time} {'(мое)' if msg.is_mine else '(чужое)'}: {msg.text}")
 
+    if TEST == 4:   #тест поиска нужного чата и отправка текста
+        viber = ViberWindow()
+        viber.activate()
+        viber.find_and_open_chat("👨🔧Р̳е̳м̳о̳н̳т̳🚚 ⒷⓉⒸ🛠")
