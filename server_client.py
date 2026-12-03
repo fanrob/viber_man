@@ -25,8 +25,8 @@ logger = logging.getLogger(__name__)
 # Настройки сервера (ПОМЕНЯТЬ на боевые)
 # ---------------------------------------------------------------------------
 
-SERVER_HOST = "192.168.1.100"  # TODO: боевой адрес сервера chat-multip
-SERVER_PORT = 21000            # CHAT_MULTI_API_PORT на сервере
+SERVER_HOST = "192.168.1.6"  # TODO: боевой адрес сервера chat-multip
+SERVER_PORT = 20124            # CHAT_MULTI_API_PORT на сервере
 SERVER_BASE_URL = f"http://{SERVER_HOST}:{SERVER_PORT}/v1/integration"
 
 # Токен из таблицы settings сервера (ключ integration_token). Пустая строка —

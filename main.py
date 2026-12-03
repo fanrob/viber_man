@@ -1,15 +1,18 @@
-from datetime import datetime
+import logging
+import sqlite3
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 
-import ocr_screen
 import server_client
 import viber_window
-import logging
 
 
 viber = viber_window.ViberWindow()
 logger = logging.getLogger(__name__)
+DB_PATH = Path(__file__).with_name("viber_messages.sqlite3")
+POLL_INTERVAL = 5
 
 # Экраном Viber одновременно управляет только один поток: главный цикл
 # (чтение входящих) и поток outbox (отправка ответов) иначе начнут
@@ -24,6 +27,59 @@ ui_lock = threading.Lock()
 # Очередь ответов мастеров (фоновый опрос сервера)
 # ---------------------------------------------------------------------------
 
+def init_db() -> sqlite3.Connection:
+    """Создать локальную очередь входящих сообщений, ожидающих отправки."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS pending_server_messages (
+               msg_id TEXT PRIMARY KEY,
+               peer TEXT NOT NULL,
+               text TEXT NOT NULL,
+               client_name TEXT NOT NULL
+           )"""
+    )
+    conn.commit()
+    return conn
+
+
+def queue_incoming(
+    conn: sqlite3.Connection,
+    peer: str,
+    text: str,
+    message_time: datetime | None,
+) -> None:
+    """Надёжно сохранить прочитанное сообщение до отправки на сервер."""
+    msg_id = server_client.make_msg_id(peer, text, message_time)
+    conn.execute(
+        """INSERT OR IGNORE INTO pending_server_messages
+           (msg_id, peer, text, client_name) VALUES (?, ?, ?, ?)""",
+        (msg_id, peer, text, peer),
+    )
+    conn.commit()
+
+
+def flush_incoming(conn: sqlite3.Connection) -> None:
+    """Отправлять очередь по порядку; удалять только после подтверждения API."""
+    rows = conn.execute(
+        """SELECT msg_id, peer, text, client_name
+           FROM pending_server_messages ORDER BY rowid"""
+    ).fetchall()
+    for msg_id, peer, text, client_name in rows:
+        if not server_client.send_incoming(
+            peer=peer,
+            text=text,
+            client_name=client_name,
+            msg_id=msg_id,
+        ):
+            logger.warning("Сообщение %s оставлено в локальной очереди для повтора",
+                           msg_id)
+            break
+        conn.execute(
+            "DELETE FROM pending_server_messages WHERE msg_id = ?", (msg_id,)
+        )
+        conn.commit()
+
+
 def deliver_to_viber(message: dict) -> bool:
     """Отправить ответ мастера в нужный чат Viber (ищем по имени, peer).
 
@@ -36,9 +92,16 @@ def deliver_to_viber(message: dict) -> bool:
     """
     peer = (message.get("peer") or "").strip()
     text = message.get("display_text") or message.get("text") or ""
+    attachments = message.get("attachments") or []
     if not peer:
         logger.error("deliver_to_viber: нет адресата (peer) у outbox_id=%s",
                      message.get("outbox_id"))
+        return False
+    if attachments:
+        logger.error(
+            "deliver_to_viber: вложения не поддерживаются (outbox_id=%s)",
+            message.get("outbox_id"),
+        )
         return False
     with ui_lock:  # экраном Viber одновременно управляет один поток
         return viber.send_text_to_chat(peer, text)
@@ -83,77 +146,79 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     logger.info("Запуск основного цикла...")
 
+    conn = init_db()
     threading.Thread(target=outbox_poll_loop, daemon=True).start()
 
     while True:
-        # сообщения, прочитанные с экрана; отправка на сервер — вне ui_lock,
-        # чтобы не блокировать поток outbox на время HTTP-запроса
-        to_send = []
-        with ui_lock:
-            # приводим окно к базовому состоянию
-            viber.activate()
-            viber.scroll_chats_to_up()
-            viber.close_holiday()
-            logger.info("Проверка новых сообщений...")
-            if viber.has_new_messages():
-                logger.info("Новые сообщения обнаружены.")
-                lines = viber.get_chat_list()   #получаем список чатов на экране вместе с фиолетовыми кружками
+        try:
+            with ui_lock:
+                viber.activate()
+                viber.scroll_chats_to_up()
+                viber.close_holiday()
+                logger.info("Проверка новых сообщений...")
+                if viber.has_new_messages():
+                    unread = [
+                        chat for chat in viber.get_chat_list()
+                        if chat.has_new_message
+                    ]
+                    for chat in unread:
+                        if not viber.click_chat_at(chat.position):
+                            logger.warning(
+                                "Не удалось открыть чат по позиции %s",
+                                chat.position,
+                            )
+                            continue
 
-                for line in lines:
-                    if line.has_new_message:
-                        #проверяем, что имя чата корректно и узнаем точное имя чата
-                        viber.click_chat_at(line.position)
+                        chat_name = (
+                            viber.get_opened_chat_name().strip()
+                            or chat.name.strip()
+                        )
+                        if not chat_name:
+                            logger.error(
+                                "Не удалось определить имя чата; "
+                                "сообщения не отправлены"
+                            )
+                            continue
+                        logger.info("Чтение новых сообщений из чата %r", chat_name)
 
-                        cchat_name = viber.get_opened_chat_name()       #точное имя чата, которое будем писать в БД
-                        logger.info(f"Найден чат с новым сообщением: {line.name}")
-                        logger.info(f"Открыт чат: {cchat_name}")
-                        viber.scroll_messages_to_bottom()
-                        #TODO: тут будет сначала получение даты-времени последнего сообщения из БД, а потом получение сообщений с момента последнего сообщения
-                        new_messages = viber.get_messages(datetime.datetime.now() - datetime.timedelta(minutes=3600))
-
-                        for message in new_messages:
-                            logger.info(f"Новое сообщение: {message}")
+                        # Повторяем проверенную стратегию telegram_bot.py:
+                        # читаем последние видимые сообщения; серверная
+                        # идемпотентность отсекает повторные отправки.
+                        messages = viber.get_messages(since=None, num_mess=1)
+                        for message in messages:
                             if message.is_mine:
-                                continue  # это ответ отсюда, а не реплика клиента
-                            if not message.text.strip():
-                                # TODO: картинки/файлы через этот API пока не передаются
-                                logger.warning("Пустое сообщение (файл/картинка?) — пропускаем")
                                 continue
-                            to_send.append((cchat_name, message))
+                            if not message.text.strip():
+                                logger.warning(
+                                    "Пустое сообщение из чата %r пропущено "
+                                    "(вложения API не принимает)",
+                                    chat_name,
+                                )
+                                continue
+                            if Path(message.text).is_file():
+                                logger.warning(
+                                    "Файл из чата %r не отправлен: "
+                                    "API принимает только текст",
+                                    chat_name,
+                                )
+                                continue
+                            queue_incoming(
+                                conn, chat_name, message.text, message.time
+                            )
 
-        # отправляем прочитанные реплики клиента на сервер (заявка создастся
-        # сама); peer — имя чата, позже заменим на viber_id
-        for cchat_name, message in to_send:
-            server_client.send_incoming(
-                peer=cchat_name,
-                text=message.text,
-                client_name=cchat_name,
-                msg_id=server_client.make_msg_id(
-                    cchat_name, message.text, message.time),
-            )
+            # HTTP выполняется вне ui_lock, чтобы не блокировать доставку
+            # ответов мастеров, пока сервер недоступен.
+            flush_incoming(conn)
+        except KeyboardInterrupt:
+            logger.info("Остановка основного цикла.")
+            conn.close()
+            break
+        except Exception:
+            logger.exception("Ошибка итерации главного цикла")
 
-
-
-
-'''
-главный цикл: 
-    проверяем новые сообщения, появился ли фиолетовый кружок - если да, то
-        проверяем, на какой строке кружок
-        кликаем по чату
-        копируем имя чата
-        крутим в самый низ
-        копируем текст сообщение снизу вверх, пока не дойдем до времени уже существующих (сверять с последним сообщением в БД)
-        отправляем на сервер новые сообщения
-    проверяем, есть ли на сервере новые для отправки - если да, то
-        получаем имя чата и текст сообщения с сервера
-        в списке чатов сканируем распознаванием нужный чат. если не находим, то
-            крутим вверх, открываем каждый чат, копируем имя чата, сверяем с нужным
-            если не находим, то сообщаем админу об ошибку и выходим с этой итерации
-        открываем чат
-        вставляем из буфера обмена текст сообщения
-        отправляем
-        TODO проверка статуса отправленого сообщения (сделаем позже)
-
-
-
-'''
+        try:
+            time.sleep(POLL_INTERVAL)
+        except KeyboardInterrupt:
+            logger.info("Остановка основного цикла.")
+            conn.close()
+            break
