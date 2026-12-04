@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Настройки сервера
 # ---------------------------------------------------------------------------
 
-SERVER_HOST = "192.168.1.6"  # TODO: боевой адрес сервера chat-multip
+SERVER_HOST = "192.168.1.6"  
 SERVER_PORT = 20124            # CHAT_MULTI_API_PORT на сервере
 SERVER_BASE_URL = f"http://{SERVER_HOST}:{SERVER_PORT}/v1/integration"
 

@@ -340,14 +340,10 @@ class ViberWindow:
             if line.name in tried or not names_match(line.name, name):
                 continue
             tried.add(line.name)
-            # TODO: после прокрутки колесиком строка чата может съехать на
-            # несколько пикселей вверх/вниз — клик по line.position может
-            # прийтись не в ту строку; понадобится уточнение позиции
-            # (например, скан строки на искомый текст перед кликом)
             if not self.click_chat_at(line.position):
                 continue
             # TODO: при открытии чата ради проверки имени можем случайно
-            # отметить прочитанным новое сообщение в этом чате — игнорируем
+            # отметить прочитанным новое сообщение в этом чате — пока игнорируем
             opened = self.get_opened_chat_name()
             if names_match(opened, name):
                 logger.info("find_chat: чат %r найден и открыт", opened)
@@ -600,6 +596,22 @@ class ViberWindow:
         ax, ay, aw, ah = self._absolute_zone(cfg.MESSAGES_LIST_ZONE)
         segments: List[_MessageSegment] = []
         signature = []
+
+        # Закрепленное сообщение может перекрывать верх ленты белой полосой.
+        pinned_scan = ScreenAnalyzer.capture_region(
+            ax + cfg.MESSAGES_PINNED_SCAN_X, ay, 1, ah
+        )
+        if pinned_scan.getpixel((0, 1)) == cfg.BACKGROUND_ANOTH_MESS:
+            chat_top = next(
+                (row for row in range(1, pinned_scan.height)
+                 if pinned_scan.getpixel((0, row)) != cfg.BACKGROUND_ANOTH_MESS),
+                None,
+            )
+            if chat_top is None:
+                logger.warning("Не найдена граница белой полосы закрепленного сообщения")
+                return [], ()
+            ay += chat_top
+            ah -= chat_top
 
         # Частный случай: в групповом чате слева от чужих пузырей стоят
         # аватарки, поэтому в полосе 0..ANOTH_MESS_SCAN_X почти нет белых
@@ -1279,7 +1291,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     
-    TEST = 4
+    TEST = 1
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
@@ -1304,9 +1316,9 @@ if __name__ == "__main__":
         print(f"Окно '{viber.title}': {viber._window_rect()}")
         print(f"Есть новые сообщения: {viber.has_new_messages()}")
         print(f"Позиции непрочитанных (заглушка): {viber.find_unread_chat_positions()}")
-        print(f"Чаты на экране (заглушка): {viber.get_chat_list()}")
-        print(f"Сообщения: {viber.get_messages()}")
-
+        print(f"Чаты на экране : {viber.get_chat_list()}")
+        #print(f"Сообщения: {viber.get_messages()}")
+        quit()
         #тестовый цикл сканирования чатов и получения их имён
         while True:
             try:

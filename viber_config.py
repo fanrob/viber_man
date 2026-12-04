@@ -86,6 +86,7 @@ MESSAGE_INPUT_ZONE: Zone = (330, 690, 640, 50)
 MESSAGES_LIST_ZONE: Zone = (300, 112, 473, 413) #773,525
 FULL_MESSAGES_LIST_ZONE: Zone = (300, 112, 484, 467) #784,Y=579
 
+MESSAGES_PINNED_SCAN_X: int = 4  # вертикальная линия для обнаружения закрепленной белой полосы
 
 
 # Вертикальные линии сканирования внутри MESSAGES_LIST_ZONE (отсчёт от левого
