@@ -181,7 +181,6 @@ if __name__ == "__main__":
                             continue
                         logger.info("Чтение новых сообщений из чата %r", chat_name)
 
-                        # Повторяем проверенную стратегию telegram_bot.py:
                         # читаем последние видимые сообщения; серверная
                         # идемпотентность отсекает повторные отправки.
                         messages = viber.get_messages(since=None, num_mess=1)
@@ -198,7 +197,7 @@ if __name__ == "__main__":
                             if Path(message.text).is_file():
                                 logger.warning(
                                     "Файл из чата %r не отправлен: "
-                                    "API принимает только текст",
+                                    "API принимает только текст",           #TODO: сделать отправку файлов и фото(видео) через API
                                     chat_name,
                                 )
                                 continue

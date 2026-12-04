@@ -251,6 +251,7 @@ class ViberWindow:
         Высота строчки чата - 72 пикс
         вначале списка чатов может быть поле с днюхами(не обязательно), потом список чатов, потом реклама(тоже не обязательно)
         поле с днюхами 40 px, цвет 115, 96, 242
+        Смещение первой строки определяется по переходу от белого к аватару.
 
         """
         
@@ -260,8 +261,35 @@ class ViberWindow:
         x, y, width, height = self._absolute_zone(cfg.CHAT_LIST_ZONE)
         ScreenAnalyzer.move_mouse_to(x + width + 30, y + height // 2, duration=0.4)
 
-        #теперь список чатов. Высота строки чата - 72 px. Сканируем список чатов сверху вниз, пока не дойдём до конца зоны списка чатов
-        cury = 0
+        # Найти верх первой полностью видимой строки по переходу от белого
+        # фона к аватару на вертикальной линии слева от списка.
+        scan_x = cfg.CHAT_LIST_ZONE[0] + cfg.CHAT_LIST_BOUNDARY_SCAN_X
+        scan_left, scan_top, _, scan_height = self._absolute_zone(
+            (scan_x, cfg.CHAT_LIST_ZONE[1], 1, cfg.CHAT_LIST_ZONE[3])
+        )
+        scan_image = ScreenAnalyzer.capture_region(scan_left, scan_top, 1, scan_height)
+        white_color = cfg.CHAT_LIST_BOUNDARY_WHITE_COLOR
+        first_white_y = next(
+            (row for row in range(scan_image.height)
+             if scan_image.getpixel((0, row)) == white_color),
+            None,
+        )
+        if first_white_y is None:
+            raise ViberWindowError("Не найден белый пиксель на линии определения границы списка чатов")
+
+        avatar_y = next(
+            (row for row in range(first_white_y + 1, scan_image.height)
+             if scan_image.getpixel((0, row)) != white_color),
+            None,
+        )
+        if avatar_y is None:
+            raise ViberWindowError("Не найден край аватара на линии определения границы списка чатов")
+
+        cury = avatar_y - cfg.CHAT_LIST_AVATAR_TOP_OFFSET
+        while cury < 0:
+            cury += cfg.CHAT_RECORD_HEIGHT
+
+        # Сканируем строки чатов сверху вниз до конца зоны списка.
         chat_list = []
         while cury < cfg.CHAT_LIST_ZONE[3]:
             # 1. получаем зону с названием чата

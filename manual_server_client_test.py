@@ -69,18 +69,18 @@ def poll_outbox() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Ручная проверка отправки сообщений и опроса outbox."
-    )
-    parser.add_argument(
-        "mode",
-        choices=("send", "poll"),
-        help="'send' отправляет тестовое сообщение; 'poll' печатает ответы",
-    )
-    args = parser.parse_args()
-
-    if args.mode == "send":
-        return send_test_message()
+    # parser = argparse.ArgumentParser(
+    #     description="Ручная проверка отправки сообщений и опроса outbox."
+    # )
+    # parser.add_argument(
+    #     "mode",
+    #     choices=("send", "poll"),
+    #     help="'send' отправляет тестовое сообщение; 'poll' печатает ответы",
+    # )
+    # args = parser.parse_args()
+    #if args.mode == "send":
+    
+    #return send_test_message()
 
     try:
         poll_outbox()
