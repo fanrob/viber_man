@@ -193,6 +193,27 @@ class ViberWindow:
             x, y = self._abs_pnt(cfg.BUTTON_CLOSE_HOLIDAY_FIELD)
             ScreenAnalyzer.click_in_place(x, y)
             time.sleep(cfg.CLICK_SETTLE_DELAY)
+
+    @retry_forever
+    def close_not_in_contacts(self):
+        """Закрыть уведомление «собеседник не в контактах», если оно висит.
+
+        Индикатор уведомления — пиксели цвета NOT_IN_CONTACTS_COLOR в зоне
+        NOT_IN_CONTACTS_ZONE (в координатах окна). Если найдены — кликаем
+        по кнопке закрытия BUTTON_CLOSE_NOT_IN_CONTACTS и ждём стандартную
+        паузу NOT_IN_CONTACTS_CLOSE_DELAY, чтобы уведомление исчезло.
+        """
+        color_matches = ScreenAnalyzer.has_color_in_region(
+            *self._absolute_zone(cfg.NOT_IN_CONTACTS_ZONE),
+            cfg.NOT_IN_CONTACTS_COLOR,
+            cfg.NOT_IN_CONTACTS_COLOR_TOLERANCE,
+            cfg.NOT_IN_CONTACTS_MIN_PIXELS
+        )
+        if color_matches:
+            logger.info("Уведомление «собеседник не в контактах» обнаружено, закрываем...")
+            x, y = self._abs_pnt(cfg.BUTTON_CLOSE_NOT_IN_CONTACTS)
+            ScreenAnalyzer.click_in_place(x, y)
+            time.sleep(cfg.NOT_IN_CONTACTS_CLOSE_DELAY)
         
     # ------------------------------------------------------------------
     # 1. Новые сообщения
@@ -480,16 +501,26 @@ class ViberWindow:
     # ------------------------------------------------------------------
 
     @retry_forever
-    def get_messages(self, since: datetime | None = None, num_mess: int = 4) -> List[Message]:
+    def get_messages(self, since: datetime | None = None,
+                     num_mess: int | None = None,
+                     known_texts: set[str] | None = None) -> List[Message]:
         """Сообщения открытого чата, от старых к новым.
 
-        Чтение идёт снизу вверх, пока не будет достигнуто уже известное
-        сообщение (граница `since`) — чтобы не читать обработанное ранее.
+        Чтение идёт снизу вверх (от новых к старым) и останавливается на
+        первой встреченной границе, чтобы не читать обработанное ранее:
+            * `since` — распознано время не новее since;
+            * текст совпал с known_texts (сообщение уже читалось ранее);
+            * встретилось моё сообщение (оно включается в результат, чтение
+              старше — прекращается);
+            * num_mess (если задан) — набран максимум сообщений.
 
         Args:
             since: если задан — возвращаются только сообщения новее этого
-                времени; None — все видимые сообщения.
-            num_mess: сколько максимум считать сообщений
+                времени; None — без границы по времени.
+            num_mess: максимум сообщений; None — без лимита (читаем до
+                границы).
+            known_texts: тексты ранее прочитанных сообщений этого чата —
+                чтение останавливается на первом совпадении (снизу вверх).
         Returns:
             Список сообщений (text + time + от кого), от старых к новым.
         """
@@ -507,6 +538,8 @@ class ViberWindow:
                         получаю прямоугольник, где находится время
             распознаю время, если оно не корректно распозналось, то считаю, что оно ещё входит в нужный временной промежуток
             если время уже ранее, чем на входе функции, то прерываю цикл
+            если текст совпал с ранее прочитанным (known_texts) — прерываю цикл
+            если встретил моё сообщение — включаю его и прерываю цикл
             копирую правой кнопкой текст сообщения
             записываю известные данные в буффер
             программно нажимаю pageup
@@ -519,6 +552,7 @@ class ViberWindow:
 
         # 1. активируем окно, держим фокус в ленте, прокручиваем в самый низ
         self.activate()
+        self.close_not_in_contacts()  # закрыть уведомление «нет в контактах», если висит
         self.scroll_messages_to_bottom()
         time.sleep(cfg.CLICK_DEFAULT_DELAY)
         found: List[Message] = []   # порядок сбора: снизу вверх (новые -> старые)
@@ -539,7 +573,8 @@ class ViberWindow:
                 logger.info("Страница %d: отрезков сообщений не найдено", page)
                 break
 
-            reached_old = False
+            # дошли ли до границы чтения на этой странице (см. docstring)
+            reached_boundary = False
             for seg in segments:  # снизу вверх: сначала новые сообщения
                 
                 msg_time = self._read_message_time(seg)
@@ -547,27 +582,39 @@ class ViberWindow:
                 # интервале (см. план). Распознано и не новее since -> хватит.
                 if since is not None and msg_time is not None and msg_time <= since:
                     logger.info("Достигнута граница since=%s", since)
-                    reached_old = True
+                    reached_boundary = True
                     break
 
                 text = self._copy_message_text(seg)
-                
-                
-                if not text:
-                    continue
 
-                key = (text, msg_time, seg.is_mine)
-                if key in seen:
-                    continue  # уже прочитано (пересечение страниц после PageUp)
-                seen.add(key)
-                found.append(Message(text=text, time=msg_time, is_mine=seg.is_mine))
-                num += 1
-                if num > num_mess:
+                # Граница «уже прочитано»: текст совпал с ранее прочитанным
+                # сообщением этого чата — старше читать не нужно
+                if text and known_texts is not None and text in known_texts:
+                    logger.info("Достигнуто уже прочитанное сообщение — стоп")
+                    reached_boundary = True
                     break
 
-            if num > num_mess:
-                break
-            if reached_old:
+                if text:
+                    key = (text, msg_time, seg.is_mine)
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(Message(text=text, time=msg_time, is_mine=seg.is_mine))
+                        num += 1
+
+                # Граница «моё сообщение»: включаем его в результат и
+                # останавливаемся — всё старше уже обработано
+                if seg.is_mine:
+                    logger.info("Достигнуто моё сообщение — стоп")
+                    reached_boundary = True
+                    break
+
+                # Страховочный лимит количества (num_mess=None — без лимита)
+                if num_mess is not None and num >= num_mess:
+                    logger.info("Достигнут лимит num_mess=%d", num_mess)
+                    reached_boundary = True
+                    break
+
+            if reached_boundary:
                 break
 
             # на страницу назад — читаем более старые сообщения
@@ -1294,7 +1341,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     
-    TEST = 4
+    TEST = 3
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()

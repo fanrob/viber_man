@@ -28,7 +28,7 @@ ui_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 
 def init_db() -> sqlite3.Connection:
-    """Создать локальную очередь входящих сообщений, ожидающих отправки."""
+    """Создать локальную очередь входящих и таблицу прочитанных сообщений."""
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS pending_server_messages (
@@ -38,8 +38,34 @@ def init_db() -> sqlite3.Connection:
                client_name TEXT NOT NULL
            )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS seen_messages (
+               chat TEXT NOT NULL,
+               content TEXT NOT NULL,
+               PRIMARY KEY (chat, content)
+           )"""
+    )
     conn.commit()
     return conn
+
+
+def load_known_texts(conn: sqlite3.Connection, chat: str) -> set[str]:
+    """Тексты уже прочитанных сообщений чата (граница чтения в get_messages)."""
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT content FROM seen_messages WHERE chat = ?", (chat,)
+        )
+    }
+
+
+def remember(conn: sqlite3.Connection, chat: str, content: str) -> None:
+    """Запомнить прочитанное сообщение (повтор не создаст дубль)."""
+    conn.execute(
+        "INSERT OR IGNORE INTO seen_messages (chat, content) VALUES (?, ?)",
+        (chat, content),
+    )
+    conn.commit()
 
 
 def queue_incoming(
@@ -181,11 +207,19 @@ if __name__ == "__main__":
                             continue
                         logger.info("Чтение новых сообщений из чата %r", chat_name)
 
-                        # читаем последние видимые сообщения; серверная
-                        # идемпотентность отсекает повторные отправки.
-                        messages = viber.get_messages(since=None, num_mess=1)
+                        # читаем снизу вверх все новые сообщения (их может быть
+                        # 2 и больше подряд), пока не упрёмся в моё сообщение
+                        # или уже прочитанное ранее (текст из seen_messages)
+                        messages = viber.get_messages(
+                            since=None,
+                            known_texts=load_known_texts(conn, chat_name),
+                        )
                         for message in messages:
                             if message.is_mine:
+                                # моё сообщение — граница новых: запоминаем,
+                                # чтобы следующий опрос остановился на нём
+                                if message.text.strip():
+                                    remember(conn, chat_name, message.text)
                                 continue
                             if not message.text.strip():
                                 logger.warning(
@@ -200,10 +234,12 @@ if __name__ == "__main__":
                                     "API принимает только текст",           #TODO: сделать отправку файлов и фото(видео) через API
                                     chat_name,
                                 )
+                                remember(conn, chat_name, message.text)
                                 continue
                             queue_incoming(
                                 conn, chat_name, message.text, message.time
                             )
+                            remember(conn, chat_name, message.text)
 
             # HTTP выполняется вне ui_lock, чтобы не блокировать доставку
             # ответов мастеров, пока сервер недоступен.

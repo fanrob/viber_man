@@ -1,4 +1,5 @@
-"""Минимальный мост Viber -> Telegram: пересылает новые сообщения только мне.
+"""Тестовый модуль чтения новых сообщений
+    Минимальный мост Viber -> Telegram: пересылает новые сообщения только мне.
 
 Алгоритм (по плану):
     1) постоянно проверяем список чатов Viber на кружки новых сообщений;
@@ -89,6 +90,16 @@ def remember(conn: sqlite3.Connection, chat: str, content: str) -> None:
     conn.commit()
 
 
+def load_known_texts(conn: sqlite3.Connection, chat: str) -> set[str]:
+    """Тексты уже прочитанных сообщений чата (граница чтения в get_messages)."""
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT content FROM seen_messages WHERE chat = ?", (chat,)
+        )
+    }
+
+
 # ---------------------------------------------------------------------------
 # Telegram
 # ---------------------------------------------------------------------------
@@ -133,7 +144,11 @@ def process_chat(viber: ViberWindow, conn: sqlite3.Connection, chat: ChatEntry) 
     else:
         print('прочитан чат: '+name)
 
-    messages = viber.get_messages(since=None, num_mess=1)  # от старых к новым
+    # снизу вверх все новые, пока не упрёмся в моё или уже прочитанное
+    # (границы — внутри get_messages; лимита количества нет)
+    messages = viber.get_messages(
+        since=None, known_texts=load_known_texts(conn, name)
+    )  # от старых к новым
     if not messages:
         return
     print ("прочитаны сообщения (%d)",len(messages))
