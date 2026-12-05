@@ -177,6 +177,8 @@ class ScreenAnalyzer:
         count = ScreenAnalyzer.count_color_pixels_in_region(
             x, y, width, height, target_color, tolerance
         )
+        #image = ScreenAnalyzer.capture_region(x, y, width, height)        
+        #image.save(f"has_color_in_region_{int(time.time() * 1000)}.png")  # для отладки
         return count >= min_pixels
 
     @staticmethod
