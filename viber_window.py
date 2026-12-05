@@ -177,6 +177,8 @@ class ViberWindow:
         #корректировка в 30 для строки заголовка окна
         return left + CORRECTION_X + point[0], top + CORRECTION_Y + point[1]
 
+    _absolute_point = _abs_pnt
+
     @retry_forever
     def close_holiday(self):
         #проверяем что есть полоска с днюхой и кликаем по закрытию
@@ -1179,7 +1181,7 @@ class ViberWindow:
     # ------------------------------------------------------------------
 
     @retry_forever
-    def send_message(self, text: str) -> None:
+    def send_message(self, text: str, debug: bool = False) -> None:
         """Отправить текст в поле ввода открытого чата.
 
         Клик по полю ввода -> ввод текста (буфер обмена + Ctrl+V) -> Enter.
@@ -1190,14 +1192,15 @@ class ViberWindow:
         self.activate()
 
         # Клик по полю ввода, чтобы перевести фокус в него
-        x, y, width, height = self._absolute_zone(cfg.MESSAGE_INPUT_ZONE)
-        ScreenAnalyzer.click_in_place(x + width // 2, y + height // 2)
+        x, y = self._abs_pnt(cfg.MESSAGE_INPUT_POINT)
+        ScreenAnalyzer.click_in_place(x, y)
         time.sleep(cfg.CLICK_SETTLE_DELAY)
 
         ScreenAnalyzer.type_text_clipboard(text)
         time.sleep(cfg.SEND_KEY_DELAY)
 
-        ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)
+        if not debug:
+            ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)
 
     def type_message(self, text: str) -> None:
         """Ввести текст в поле ввода, НЕ отправляя его.
@@ -1291,7 +1294,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     
-    TEST = 1
+    TEST = 4
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
@@ -1319,6 +1322,7 @@ if __name__ == "__main__":
         print(f"Чаты на экране : {viber.get_chat_list()}")
         #print(f"Сообщения: {viber.get_messages()}")
         quit()
+
         #тестовый цикл сканирования чатов и получения их имён
         while True:
             try:
@@ -1351,4 +1355,5 @@ if __name__ == "__main__":
     if TEST == 4:   #тест поиска нужного чата и отправка текста
         viber = ViberWindow()
         viber.activate()
-        viber.find_and_open_chat("👨🔧Р̳е̳м̳о̳н̳т̳🚚 ⒷⓉⒸ🛠")
+        viber.find_and_open_chat("Роберт Петрович Гердт")
+        viber.send_message("test")
