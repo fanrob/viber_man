@@ -240,6 +240,7 @@ if __name__ == "__main__":
                                 conn, chat_name, message.text, message.time
                             )
                             remember(conn, chat_name, message.text)
+                        viber.scroll_messages(1)        #прокрутка вверх, чтобы автоматом не отмечались новые сообщ прочитанными
 
             # HTTP выполняется вне ui_lock, чтобы не блокировать доставку
             # ответов мастеров, пока сервер недоступен.
