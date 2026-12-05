@@ -104,6 +104,7 @@ def flush_incoming(conn: sqlite3.Connection) -> None:
             "DELETE FROM pending_server_messages WHERE msg_id = ?", (msg_id,)
         )
         conn.commit()
+        viber.scroll_messages(1)        #прокрутка вверх, чтобы автоматом не отмечались новые сообщ прочитанными
 
 
 def deliver_to_viber(message: dict) -> bool:
