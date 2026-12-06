@@ -367,18 +367,18 @@ class ViberWindow:
             Найденный чат (уже открыт) или None, если на экране его нет.
         """
         if lines is None:
-            lines = self.get_chat_list()
-        tried: set = set()
+            lines = self.get_chat_list()            #TODO: имя чата может не распознаться ('' или пара букв) - нужно заходить внутрь и читать чат
+        
         for line in lines:
-            if line.name in tried or not names_match(line.name, name):
+            if not names_match(line.name, name):    # примерная проверка, похоже ли имя на наш вариант
                 continue
-            tried.add(line.name)
+            
             if not self.click_chat_at(line.position):
                 continue
-            # TODO: при открытии чата ради проверки имени можем случайно
-            # отметить прочитанным новое сообщение в этом чате — пока игнорируем
+                                                            # TODO: при открытии чата ради проверки имени можем случайно
+                                                            # отметить прочитанным новое сообщение в этом чате — пока игнорируем
             opened = self.get_opened_chat_name()
-            if names_match(opened, name):
+            if opened == name:              # точное совпадение имени
                 logger.info("find_chat: чат %r найден и открыт", opened)
                 return line
             logger.info("find_chat: открыт чат %r не совпал с %r — ищем дальше",

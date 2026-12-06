@@ -22,12 +22,16 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from pathlib import Path
 from typing import Callable, TypeVar, cast
 
 # Минск: постоянный UTC+3 (Беларусь не переводит часы с 2011 года).
 MINSK_TZ = timezone(timedelta(hours=3))
 
 RETRY_DELAY = 0.5  # секунд между попытками (вне зависимости от их количества)
+
+# Файл логов рядом с модулем — его же читает отладочный log_bot.py
+LOG_FILE = Path(__file__).with_name("viber.log")
 
 
 def _minsk_converter(ts: float | None = None) -> time.struct_time:
@@ -40,6 +44,11 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%d.%m.%Y %H:%M:%S",
+    # в файл (append, utf-8 — кириллица) + по-прежнему в консоль
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
 )
 # staticmethod: logging вызывает converter как self.converter(ts) через класс
 logging.Formatter.converter = staticmethod(_minsk_converter)  # type: ignore[assignment]

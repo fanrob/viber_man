@@ -126,7 +126,7 @@ def deliver_to_viber(message: dict) -> bool:
         return False
     if attachments:
         logger.error(
-            "deliver_to_viber: вложения не поддерживаются (outbox_id=%s)",
+            "deliver_to_viber: вложения не поддерживаются (outbox_id=%s)",      #TODO добавить поддержку вложений
             message.get("outbox_id"),
         )
         return False
