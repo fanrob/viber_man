@@ -104,7 +104,7 @@ def flush_incoming(conn: sqlite3.Connection) -> None:
             "DELETE FROM pending_server_messages WHERE msg_id = ?", (msg_id,)
         )
         conn.commit()
-        viber.scroll_messages(1)        #прокрутка вверх, чтобы автоматом не отмечались новые сообщ прочитанными
+        
 
 
 def deliver_to_viber(message: dict) -> bool:
@@ -131,8 +131,9 @@ def deliver_to_viber(message: dict) -> bool:
         )
         return False
     with ui_lock:  # экраном Viber одновременно управляет один поток
-        return viber.send_text_to_chat(peer, text)
-
+        k = viber.send_text_to_chat(peer, text)
+        viber.scroll_messages(1)        #прокрутка вверх, чтобы автоматом не отмечались новые сообщ прочитанными
+        return k
 
 def outbox_poll_loop() -> None:
     """Фоновый поток: long-poll GET /outbox и подтверждение доставки.
