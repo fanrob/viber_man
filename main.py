@@ -12,7 +12,7 @@ import viber_window
 viber = viber_window.ViberWindow()
 logger = logging.getLogger(__name__)
 DB_PATH = Path(__file__).with_name("viber_messages.sqlite3")
-POLL_INTERVAL = 5
+POLL_INTERVAL = 0.1
 
 # Экраном Viber одновременно управляет только один поток: главный цикл
 # (чтение входящих) и поток outbox (отправка ответов) иначе начнут
@@ -38,6 +38,16 @@ def init_db() -> sqlite3.Connection:
                client_name TEXT NOT NULL
            )"""
     )
+    # миграция старых БД: колонки для файлов и времени сообщения
+    for ddl in (
+        "ALTER TABLE pending_server_messages "
+        "ADD COLUMN is_file INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE pending_server_messages ADD COLUMN sent_at TEXT",
+    ):
+        try:
+            conn.execute(ddl)
+        except sqlite3.OperationalError:
+            pass  # колонка уже есть
     conn.execute(
         """CREATE TABLE IF NOT EXISTS seen_messages (
                chat TEXT NOT NULL,
@@ -68,38 +78,115 @@ def remember(conn: sqlite3.Connection, chat: str, content: str) -> None:
     conn.commit()
 
 
+def format_sent_at(message_time: datetime | None) -> str | None:
+    """Время сообщения в формате sent_at сервера (ISO 8601 до секунды).
+
+    None, если время не распознано — тогда сервер возьмёт своё.
+    """
+    if message_time is None:
+        return None
+    return message_time.isoformat(timespec="seconds")
+
+
 def queue_incoming(
     conn: sqlite3.Connection,
     peer: str,
     text: str,
     message_time: datetime | None,
+    is_file: bool = False,
 ) -> None:
-    """Надёжно сохранить прочитанное сообщение до отправки на сервер."""
+    """Надёжно сохранить прочитанное сообщение до отправки на сервер.
+
+    Args:
+        is_file: True — text это путь к файлу, строка уйдёт через
+            POST /attachments (см. queue_files).
+    """
     msg_id = server_client.make_msg_id(peer, text, message_time)
     conn.execute(
         """INSERT OR IGNORE INTO pending_server_messages
-           (msg_id, peer, text, client_name) VALUES (?, ?, ?, ?)""",
-        (msg_id, peer, text, peer),
+           (msg_id, peer, text, client_name, is_file, sent_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (msg_id, peer, text, peer, int(is_file),
+         format_sent_at(message_time)),
     )
     conn.commit()
 
 
+def queue_files(
+    conn: sqlite3.Connection,
+    peer: str,
+    paths: list[str],
+    message_time: datetime | None,
+) -> None:
+    """Поставить в очередь все файлы одного сообщения клиента.
+
+    В одном сообщении Viber может быть несколько фото: каждому — своя
+    строка очереди со своим file_id (INTEGRATION.md: «Несколько файлов
+    одного сообщения» — несколько запросов с одним sent_at). Сейчас
+    читается только одно фото на сообщение, поэтому paths обычно с одним
+    элементом; когда чтение начнёт возвращать несколько — список только
+    расширится, код не меняется.
+    """
+    for path in paths:
+        queue_incoming(conn, peer, path, message_time, is_file=True)
+
+
 def flush_incoming(conn: sqlite3.Connection) -> None:
-    """Отправлять очередь по порядку; удалять только после подтверждения API."""
+    """Отправлять очередь по порядку; удалять только после подтверждения API.
+
+    Строки с is_file=1 уходят через POST /attachments (файл клиента).
+    Постоянный отказ сервера (413/415/422) или неразборчивый файл — строка
+    убирается, чтобы очередь не встала намертво; временные сбои оставляют
+    строку и прерывают рассылку до следующего цикла.
+    """
     rows = conn.execute(
-        """SELECT msg_id, peer, text, client_name
+        """SELECT msg_id, peer, text, client_name, is_file, sent_at
            FROM pending_server_messages ORDER BY rowid"""
     ).fetchall()
-    for msg_id, peer, text, client_name in rows:
-        if not server_client.send_incoming(
-            peer=peer,
-            text=text,
-            client_name=client_name,
-            msg_id=msg_id,
-        ):
-            logger.warning("Сообщение %s оставлено в локальной очереди для повтора",
-                           msg_id)
-            break
+    for msg_id, peer, text, client_name, is_file, sent_at in rows:
+        try:
+            if is_file:
+                if not Path(text).is_file():
+                    logger.error("Файл %r пропал — строка %s убрана из очереди",
+                                 text, msg_id)
+                else:
+                    server_client.send_attachment(
+                        path=text,
+                        peer=peer,
+                        file_id=msg_id,
+                        sent_at=sent_at or "",
+                        client_name=client_name,
+                    )
+            elif not server_client.send_incoming(
+                peer=peer,
+                text=text,
+                client_name=client_name,
+                msg_id=msg_id,
+                sent_at=sent_at,
+            ):
+                logger.warning(
+                    "Сообщение %s оставлено в локальной очереди для повтора",
+                    msg_id,
+                )
+                break
+        except server_client.ServerError as exc:
+            if exc.status in (413, 415, 422):
+                # постоянный отказ (слишком большой / чужой тип / невалидные
+                # поля): повтор бессмысленен, иначе очередь встанет намертво
+                logger.error(
+                    "Сервер отклонил строку %s (HTTP %s) — убрана из очереди: %s",
+                    msg_id, exc.status, exc,
+                )
+            else:
+                logger.warning(
+                    "Строка %s оставлена в локальной очереди для повтора: %s",
+                    msg_id, exc,
+                )
+                break
+        except OSError as exc:
+            # файл не читается с диска — повтор не поможет
+            logger.error("Строка %s: файл не читается (%s) — убрана из очереди",
+                         msg_id, exc)
         conn.execute(
             "DELETE FROM pending_server_messages WHERE msg_id = ?", (msg_id,)
         )
@@ -231,10 +318,11 @@ if __name__ == "__main__":
                                 )
                                 continue
                             if Path(message.text).is_file():
-                                logger.warning(
-                                    "Файл из чата %r не отправлен: "
-                                    "API принимает только текст",           #TODO: сделать отправку файлов и фото(видео) через API
-                                    chat_name,
+                                # фото/файл клиента → POST /attachments;
+                                # список на случай нескольких фото в сообщении
+                                queue_files(
+                                    conn, chat_name, [message.text],
+                                    message.time,
                                 )
                                 remember(conn, chat_name, message.text)
                                 continue

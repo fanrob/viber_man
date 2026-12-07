@@ -466,22 +466,18 @@ class ViberWindow:
     def scroll_chats_to_up(self):
         #проверить, что кнопка вверх списка чатов видна (т.е. список не прокручен до верха)
         x, y, width, height = self._absolute_zone(cfg.BUTTON_UP_ZONE)
-        if not ScreenAnalyzer.has_color_in_region(
+        if ScreenAnalyzer.has_color_in_region(
             x, y, width, height,
             cfg.BUTTON_UP_COLOR,
             cfg.NEW_MESSAGE_COLOR_TOLERANCE,
             cfg.BUTTON_UP_MIN_PIXELS,
         ):
-            for _ in range(3):  # если кнопки вверх нет, то просто прокрутим вверх немного на всякий случай
-                self._scroll(cfg.CHATS_SCROLL_POINT, cfg.SCROLL_UP, cfg.SCROLL_AMOUNT)
-        else:
+            #for _ in range(3):  # если кнопки вверх нет, то просто прокрутим вверх немного на всякий случай
+            #    self._scroll(cfg.CHATS_SCROLL_POINT, cfg.SCROLL_UP, cfg.SCROLL_AMOUNT)
+
             #нажать мышкой на кнопку вверх списка чатов, чтобы прокрутить наверх
             x, y = self._abs_pnt(cfg.BUTTON_UP)
             ScreenAnalyzer.click_in_place(x, y)
-
-        time.sleep(cfg.SCROLL_SETTLE_DELAY)
-
-
 
     # ------------------------------------------------------------------
     # 4. Скролл ленты сообщений
