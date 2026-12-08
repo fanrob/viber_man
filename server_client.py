@@ -6,6 +6,8 @@
                         (POST /v1/integration/messages, заявка создаётся сама);
     send_attachment() — входящий файл/фото клиента (POST /v1/integration/
                         attachments, multipart/form-data);
+    download_attachment() — скачать вложение ответа мастера (GET /v1/
+                        integration/attachments/{id}, байты файла);
     fetch_outbox()    — забрать ответы мастеров, ждущие отправки клиенту
                         (GET /v1/integration/outbox, long-poll);
     ack_sent()/ack_failed() — подтвердить доставку (или сбой), иначе через
@@ -18,6 +20,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -295,6 +298,67 @@ def send_attachment(path: str, peer: str, file_id: str = "",
 # ---------------------------------------------------------------------------
 # Исходящие сообщения (сервер -> клиент)
 # ---------------------------------------------------------------------------
+
+def download_attachment(attachment_id: str, dest_dir: Path,
+                        filename: str = "") -> Path:
+    """Скачать вложение ответа мастера на диск (GET /attachments/{id}).
+
+    Используется перед отправкой файла в Viber: файл сначала сохраняется
+    локально, затем его полный путь кладётся в буфер обмена (см.
+    INTEGRATION.md, «Вложения ответов мастеров»).
+
+    Args:
+        attachment_id: идентификатор вложения из outbox;
+        dest_dir: папка, куда сохранить (создаётся при необходимости);
+        filename: имя файла; "" — возьмётся из Content-Disposition
+            (fallback — attachment_id).
+
+    Returns:
+        Путь к сохранённому файлу.
+
+    Raises:
+        ServerError: сетевая ошибка либо HTTP != 2xx (у ошибки есть .status).
+    """
+    url = f"{SERVER_BASE_URL}/attachments/{urllib.parse.quote(str(attachment_id))}"
+    request = urllib.request.Request(url, headers=_headers(), method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=ATTACHMENT_TIMEOUT) as response:
+            content = response.read()
+            disposition = response.headers.get("Content-Disposition", "")
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        raise ServerError(
+            f"GET /attachments/{attachment_id} -> HTTP {exc.code}: "
+            f"{body.decode('utf-8', 'replace')[:300]}",
+            status=exc.code,
+        ) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise ServerError(f"GET /attachments/{attachment_id}: {exc}") from exc
+
+    name = filename or _filename_from_disposition(disposition) or str(attachment_id)
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / Path(name).name  # basename: имя из заголовка не выходит наружу
+    dest.write_bytes(content)
+    logger.info("download_attachment: %s -> %s (%d байт)",
+                attachment_id, dest, len(content))
+    return dest
+
+
+def _filename_from_disposition(disposition: str) -> str:
+    """Имя файла из Content-Disposition: form-data; filename="..."."""
+    if not disposition:
+        return ""
+    match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disposition,
+                      re.IGNORECASE)
+    if not match:
+        return ""
+    value = match.group(1).strip()
+    try:
+        return urllib.parse.unquote(value) if "%" in value else value
+    except (ValueError, UnicodeDecodeError):
+        return value
+
 
 def fetch_outbox(wait: int = OUTBOX_WAIT, limit: int = 1) -> List[Dict[str, Any]]:
     """Забрать ответы мастеров из очереди (long-poll).

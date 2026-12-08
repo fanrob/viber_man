@@ -45,6 +45,9 @@ import logging
 # настройка логов (время по Минску, см. retry.py) выполняется при импорте retry
 logger = logging.getLogger(__name__)
 
+# Расширения фото: при отправке в чат требуют подтверждающего Enter (превью)
+_PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
 class ViberWindowError(RuntimeError):
     """Базовая ошибка взаимодействия с окном Viber."""
 
@@ -1254,6 +1257,56 @@ class ViberWindow:
 
         if not debug:
             ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)
+
+    def send_file(self, path, is_photo: bool | None = None) -> bool:
+        """Отправить файл в УЖЕ открытый чат (outbox: мастер -> клиент).
+
+        Алгоритм:
+            1) клик по BUTTON_ATTACH_FILE (кнопка прикрепления у поля ввода);
+            2) полный путь файла кладётся в буфер обмена;
+            3) Ctrl+V — вставка пути;
+            4) Enter — файл уходит в чат;
+            5) для фото — ещё один Enter после PHOTO_CONFIRM_DELAY
+               (подтверждение превью).
+
+        Args:
+            path: путь к файлу на диске (сначала скачать с сервера!);
+            is_photo: True — нужен подтверждающий Enter после паузы;
+                None — определить по расширению файла.
+
+        Returns:
+            True — файл отправлен; False — файла нет на диске.
+        """
+        file_path = Path(path)
+        if not file_path.is_file():
+            logger.error("send_file: файла нет на диске: %s", path)
+            return False
+        if is_photo is None:
+            is_photo = file_path.suffix.lower() in _PHOTO_EXTS
+
+        self.activate()
+
+        # 1) кнопка прикрепления файла
+        x, y = self._abs_pnt(cfg.BUTTON_ATTACH_FILE)
+        ScreenAnalyzer.click_in_place(x, y)
+        time.sleep(cfg.CLICK_SETTLE_DELAY)
+
+        # 2) полный путь файла — в буфер обмена
+        ScreenAnalyzer.set_clipboard_text(str(file_path))
+        time.sleep(cfg.CLICK_SETTLE_DELAY)
+
+        # 3) вставка пути и отправка
+        ScreenAnalyzer.press_key("ctrl+v")
+        time.sleep(cfg.SEND_KEY_DELAY)
+        ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)
+
+        # 4) фото: после первого Enter появляется превью — подтверждаем вторым
+        if is_photo:
+            time.sleep(cfg.PHOTO_CONFIRM_DELAY)
+            ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)
+
+        logger.info("send_file: %s отправлен (фото=%s)", file_path.name, is_photo)
+        return True
 
     def type_message(self, text: str) -> None:
         """Ввести текст в поле ввода, НЕ отправляя его.

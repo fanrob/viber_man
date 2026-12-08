@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 import server_client
+import viber_config as cfg
 import viber_window
 
 
@@ -195,11 +196,15 @@ def flush_incoming(conn: sqlite3.Connection) -> None:
 
 
 def deliver_to_viber(message: dict) -> bool:
-    """Отправить ответ мастера в нужный чат Viber (ищем по имени, peer).
+    """Отправить ответ мастера в чат Viber: текст и/или вложения.
 
-    Чат ищется в левой панели по имени (peer) с листанием списка страницами;
-    если не найден — в лог пишется предупреждение, сообщение вернётся в
-    очередь (см. ack_failed ниже).
+    Порядок (INTEGRATION.md, «Порядок работы с файлом»): скачать каждый
+    attachment_id на диск → открыть чат по peer → текст (если есть) →
+    файлы по одному (см. ViberWindow.send_file). Скачивание выполняется
+    ДО ui_lock: HTTP может быть долгим, экраном Viber управляет один поток.
+
+    Если скачать вложение не удалось — ничего не отправляем и возвращаем
+    False: повтор уйдёт целиком, без дублей уже отправленного текста.
 
     Returns:
         True — сообщение доставлено клиенту.
@@ -211,16 +216,42 @@ def deliver_to_viber(message: dict) -> bool:
         logger.error("deliver_to_viber: нет адресата (peer) у outbox_id=%s",
                      message.get("outbox_id"))
         return False
-    if attachments:
-        logger.error(
-            "deliver_to_viber: вложения не поддерживаются (outbox_id=%s)",      #TODO добавить поддержку вложений
-            message.get("outbox_id"),
-        )
+    if not text.strip() and not attachments:
+        logger.error("deliver_to_viber: пустое сообщение без вложений "
+                     "(outbox_id=%s)", message.get("outbox_id"))
         return False
+
+    # 1) скачать все вложения заранее (вне ui_lock)
+    files: list[tuple[Path, bool]] = []
+    for att in attachments:
+        attachment_id = str(att.get("attachment_id") or "")
+        try:
+            dest = server_client.download_attachment(
+                attachment_id, cfg.OUTBOX_FOLDER,
+                filename=str(att.get("filename") or ""),
+            )
+        except server_client.ServerError as exc:
+            logger.error("deliver_to_viber: вложение %s не скачано: %s",
+                         attachment_id, exc)
+            return False
+        # kind: "photo" — картинка (нужен подтверждающий Enter),
+        # "file" — видео и всё остальное; без kind — send_file сам
+        # определит по расширению
+        kind = att.get("kind")
+        is_photo = (kind == "photo") if kind else None
+        files.append((dest, is_photo))
+
+    # 2) отправка в чат (экран — под lock)
     with ui_lock:  # экраном Viber одновременно управляет один поток
-        k = viber.send_text_to_chat(peer, text)
+        if not viber.find_and_open_chat(peer):
+            return False  # «чат не найден» уже записан в лог
+        if text.strip():
+            viber.send_message(text)
+        for dest, is_photo in files:
+            if not viber.send_file(dest, is_photo=is_photo):
+                return False
         viber.scroll_messages(1)        #прокрутка вверх, чтобы автоматом не отмечались новые сообщ прочитанными
-        return k
+    return True
 
 def outbox_poll_loop() -> None:
     """Фоновый поток: long-poll GET /outbox и подтверждение доставки.
