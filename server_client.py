@@ -172,7 +172,7 @@ def send_incoming(peer: str, text: str, sender_name: str = "",
         return False
 
     if data and data.get("duplicate"):
-        logger.info("send_incoming: дубль msg_id=%s — пропущен", msg_id)
+        pass  # дубль — сервер уже сохранил, повторять нечего
     elif data and data.get("message") is None:
         # Заявку закрыли параллельно, сообщение записать не удалось — стоит повторить
         logger.warning("send_incoming: сообщение не записано (заявка закрыта?), peer=%r", peer)
@@ -287,11 +287,6 @@ def send_attachment(path: str, peer: str, file_id: str = "",
     # ошибки НЕ скрываем: вызывающий код решает, повторить или списать строку
     _, data = _request("POST", "/attachments", payload=body,
                        timeout=ATTACHMENT_TIMEOUT, content_type=content_type)
-    if data and data.get("duplicate"):
-        logger.info("send_attachment: дубль file_id=%s — пропущен", file_id)
-    else:
-        logger.info("send_attachment: %s (%d байт) отправлен, peer=%r",
-                    file_path.name, len(content), peer)
     return True
 
 
@@ -340,8 +335,6 @@ def download_attachment(attachment_id: str, dest_dir: Path,
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / Path(name).name  # basename: имя из заголовка не выходит наружу
     dest.write_bytes(content)
-    logger.info("download_attachment: %s -> %s (%d байт)",
-                attachment_id, dest, len(content))
     return dest
 
 
