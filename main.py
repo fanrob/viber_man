@@ -299,6 +299,7 @@ if __name__ == "__main__":
         try:
             with ui_lock:
                 viber.activate()
+                viber.handle_update()  # полоса «Доступно обновление!» → клик и ожидание перезапуска окна
                 viber.scroll_chats_to_up()
                 viber.close_holiday()
                 now = time.monotonic()

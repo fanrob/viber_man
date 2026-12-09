@@ -217,7 +217,87 @@ class ViberWindow:
             x, y = self._abs_pnt(cfg.BUTTON_CLOSE_NOT_IN_CONTACTS)
             ScreenAnalyzer.click_in_place(x, y)
             time.sleep(cfg.NOT_IN_CONTACTS_CLOSE_DELAY)
-        
+
+    # ------------------------------------------------------------------
+    # Обновление Viber (фиолетовая полоса «Доступно обновление!» сверху)
+    # ------------------------------------------------------------------
+
+    @retry_forever
+    def has_update_button(self) -> bool:
+        """Есть ли вверху окна фиолетовая полоса «Доступно обновление!»."""
+        return ScreenAnalyzer.has_color_in_region(
+            *self._absolute_zone(cfg.UPDATE_BAR_ZONE),
+            cfg.UPDATE_BAR_COLOR,
+            cfg.UPDATE_BAR_COLOR_TOLERANCE,
+            cfg.UPDATE_BAR_MIN_PIXELS,
+        )
+
+    def _wait_window_gone(self, timeout: float) -> bool:
+        """Ждать, пока окно Viber исчезнет (установка обновления).
+
+        Returns:
+            True — окно исчезло; False — не исчезло за timeout секунд.
+        """
+        deadline = time.time() + timeout
+        while ScreenAnalyzer.find_window(self.title) is not None:
+            if time.time() >= deadline:
+                return False
+            time.sleep(cfg.UPDATE_POLL_INTERVAL)
+        return True
+
+    def _wait_window_present(self, timeout: float) -> bool:
+        """Ждать, пока окно Viber появится снова (после обновления).
+
+        Returns:
+            True — окно появилось; False — не появилось за timeout секунд.
+        """
+        deadline = time.time() + timeout
+        while ScreenAnalyzer.find_window(self.title) is None:
+            if time.time() >= deadline:
+                return False
+            time.sleep(cfg.UPDATE_POLL_INTERVAL)
+        return True
+
+    def handle_update(self) -> bool:
+        """Обработать кнопку обновления Viber, если она есть.
+
+        Алгоритм: клик по кнопке BUTTON_UPDATE (правый конец полосы) →
+        пауза UPDATE_CLICK_DELAY, чтобы обновление успело отреагировать
+        (окно закрывается) → ждём, пока окно исчезнет (установка) → ждём,
+        пока окно появится снова → пауза UPDATE_LOAD_DELAY (полная
+        прогрузка) → активация окна. О факте обновления пишется в лог.
+
+        Returns:
+            True — полоса обновления была и по ней кликнули;
+            False — полосы не было, работаем как обычно.
+        """
+        if not self.has_update_button():
+            return False
+        logger.info(
+            "Обновление Viber: найдена полоса «Доступно обновление!» — нажимаю"
+        )
+        x, y = self._abs_pnt(cfg.BUTTON_UPDATE)
+        ScreenAnalyzer.click_in_place(x, y)
+        time.sleep(cfg.UPDATE_CLICK_DELAY)  # ждём реакции на клик
+
+        if not self._wait_window_gone(cfg.UPDATE_GONE_TIMEOUT):
+            logger.warning(
+                "Обновление Viber: окно не закрылось за %.0f с — "
+                "обновление не запустилось?",
+                cfg.UPDATE_GONE_TIMEOUT,
+            )
+            return True
+        if not self._wait_window_present(cfg.UPDATE_RESTART_TIMEOUT):
+            logger.error(
+                "Обновление Viber: окно не появилось за %.0f с после установки",
+                cfg.UPDATE_RESTART_TIMEOUT,
+            )
+            return True
+        time.sleep(cfg.UPDATE_LOAD_DELAY)  # полная прогрузка окна
+        self.activate()
+        logger.info("Обновление Viber установлено — продолжаю работу как обычно")
+        return True
+
     # ------------------------------------------------------------------
     # 1. Новые сообщения
     # ------------------------------------------------------------------
