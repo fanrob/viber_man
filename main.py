@@ -14,6 +14,9 @@ viber = viber_window.ViberWindow()
 logger = logging.getLogger(__name__)
 DB_PATH = Path(__file__).with_name("viber_messages.sqlite3")
 POLL_INTERVAL = 0.1
+# «Проверка новых сообщений...» пишется в лог не чаще раза в 5 секунд,
+# иначе при темпе главного цикла строка заливает лог
+CHECK_LOG_INTERVAL = 5.0
 
 # Экраном Viber одновременно управляет только один поток: главный цикл
 # (чтение входящих) и поток outbox (отправка ответов) иначе начнут
@@ -249,6 +252,7 @@ def deliver_to_viber(message: dict) -> bool:
             if not viber.send_file(dest, is_photo=is_photo):
                 return False
         viber.scroll_messages(1)        #прокрутка вверх, чтобы автоматом не отмечались новые сообщ прочитанными
+    logger.info("Отправлено сообщение в чат %s", peer)
     return True
 
 def outbox_poll_loop() -> None:
@@ -257,8 +261,6 @@ def outbox_poll_loop() -> None:
     Сюда приходят только ответы мастеров клиенту; уведомления о принятии/
     закрытии заявок через этот API не приходят (см. INTEGRATION.md).
     """
-    logger.info("Опрос очереди ответов мастеров запущен (wait=%d с)",
-                server_client.OUTBOX_WAIT)
     while True:
         try:
             messages = server_client.fetch_outbox()
@@ -288,10 +290,10 @@ def outbox_poll_loop() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    logger.info("Запуск основного цикла...")
 
     conn = init_db()
     threading.Thread(target=outbox_poll_loop, daemon=True).start()
+    next_check_log = 0.0  # момент следующей записи «Проверка новых сообщений...»
 
     while True:
         try:
@@ -299,8 +301,12 @@ if __name__ == "__main__":
                 viber.activate()
                 viber.scroll_chats_to_up()
                 viber.close_holiday()
-                logger.info("Проверка новых сообщений...")
+                now = time.monotonic()
+                if now >= next_check_log:
+                    next_check_log = now + CHECK_LOG_INTERVAL
+                    logger.info("Проверка новых сообщений...")
                 if viber.has_new_messages():
+                    logger.info("Обнаружено новые сообщения")
                     unread = [
                         chat for chat in viber.get_chat_list()
                         if chat.has_new_message
@@ -323,7 +329,7 @@ if __name__ == "__main__":
                                 "сообщения не отправлены"
                             )
                             continue
-                        logger.info("Чтение новых сообщений из чата %r", chat_name)
+                        logger.info("Обнаружено новое в чате %s", chat_name)
 
                         # читаем снизу вверх все новые сообщения (их может быть
                         # 2 и больше подряд), пока не упрёмся в моё сообщение
@@ -349,6 +355,11 @@ if __name__ == "__main__":
                             if Path(message.text).is_file():
                                 # фото/файл клиента → POST /attachments;
                                 # список на случай нескольких фото в сообщении
+                                logger.info(
+                                    "Сохранено фото/видео/файл из чата %s "
+                                    "в файл %s",
+                                    chat_name, Path(message.text).name,
+                                )
                                 queue_files(
                                     conn, chat_name, [message.text],
                                     message.time,
@@ -365,7 +376,6 @@ if __name__ == "__main__":
             # ответов мастеров, пока сервер недоступен.
             flush_incoming(conn)
         except KeyboardInterrupt:
-            logger.info("Остановка основного цикла.")
             conn.close()
             break
         except Exception:
@@ -374,6 +384,5 @@ if __name__ == "__main__":
         try:
             time.sleep(POLL_INTERVAL)
         except KeyboardInterrupt:
-            logger.info("Остановка основного цикла.")
             conn.close()
             break

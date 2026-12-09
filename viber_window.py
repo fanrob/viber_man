@@ -37,7 +37,7 @@ import pytesseract
 
 import viber_config as cfg
 from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract
-from retry import retry_forever
+from retry import ERRORS_FOLDER, retry_forever
 from viber_config import CHAT_LIST_HOLIDAY_FIELD, CORRECTION_X, CORRECTION_Y, MESSAGES_SCROLL_BUTTON_ZONE, NEW_MESSAGES_ZONE, Point
 
 import logging
@@ -192,7 +192,6 @@ class ViberWindow:
             cfg.HOLIDAY_MIN_PIXELS
         )
         if color_matches:
-            print("Полоска с днюхой обнаружена, закрываем...")
             x, y = self._abs_pnt(cfg.BUTTON_CLOSE_HOLIDAY_FIELD)
             ScreenAnalyzer.click_in_place(x, y)
             time.sleep(cfg.CLICK_SETTLE_DELAY)
@@ -213,7 +212,6 @@ class ViberWindow:
             cfg.NOT_IN_CONTACTS_MIN_PIXELS
         )
         if color_matches:
-            logger.info("Уведомление «собеседник не в контактах» обнаружено, закрываем...")
             x, y = self._abs_pnt(cfg.BUTTON_CLOSE_NOT_IN_CONTACTS)
             ScreenAnalyzer.click_in_place(x, y)
             time.sleep(cfg.NOT_IN_CONTACTS_CLOSE_DELAY)
@@ -373,10 +371,7 @@ class ViberWindow:
                                                             # отметить прочитанным новое сообщение в этом чате — пока игнорируем
             opened = self.get_opened_chat_name()
             if opened == name:              # точное совпадение имени
-                logger.info("find_chat: чат %r найден и открыт", opened)
                 return line
-            logger.info("find_chat: открыт чат %r не совпал с %r — ищем дальше",
-                        opened, name)
         return None
 
     def find_and_open_chat(self, name: str) -> bool:
@@ -397,7 +392,6 @@ class ViberWindow:
             lines = self.get_chat_list()
             signature = tuple(line.name for line in lines)
             if signature == prev_signature:
-                logger.info("find_and_open_chat: список не изменился — конец ленты")
                 break
             prev_signature = signature
 
@@ -548,8 +542,6 @@ class ViberWindow:
         ''' 
 
 
-        logger.info("get_messages: начало чтения (since=%s)", since)
-
         # 1. активируем окно, держим фокус в ленте, прокручиваем в самый низ
         self.activate()
         self.close_not_in_contacts()  # закрыть уведомление «нет в контактах», если висит
@@ -561,16 +553,13 @@ class ViberWindow:
 
         num = 0     # количество прочитанных сообщений
         for page in range(cfg.MESSAGES_MAX_PAGES):
-            logger.info("страница")
             segments, signature = self._scan_message_segments()
             
             if signature == prev_signature:
-                logger.info("Страница %d не изменилась — дальше лента не прокручивается", page)
                 break
             prev_signature = signature
 
             if not segments:
-                logger.info("Страница %d: отрезков сообщений не найдено", page)
                 break
 
             # дошли ли до границы чтения на этой странице (см. docstring)
@@ -581,7 +570,6 @@ class ViberWindow:
                 # Время не распознано -> считаем, что сообщение ещё в нужном
                 # интервале (см. план). Распознано и не новее since -> хватит.
                 if since is not None and msg_time is not None and msg_time <= since:
-                    logger.info("Достигнута граница since=%s", since)
                     reached_boundary = True
                     break
 
@@ -590,7 +578,6 @@ class ViberWindow:
                 # Граница «уже прочитано»: текст совпал с ранее прочитанным
                 # сообщением этого чата — старше читать не нужно
                 if text and known_texts is not None and text in known_texts:
-                    logger.info("Достигнуто уже прочитанное сообщение — стоп")
                     reached_boundary = True
                     break
 
@@ -604,13 +591,11 @@ class ViberWindow:
                 # Граница «моё сообщение»: включаем его в результат и
                 # останавливаемся — всё старше уже обработано
                 if seg.is_mine:
-                    logger.info("Достигнуто моё сообщение — стоп")
                     reached_boundary = True
                     break
 
                 # Страховочный лимит количества (num_mess=None — без лимита)
                 if num_mess is not None and num >= num_mess:
-                    logger.info("Достигнут лимит num_mess=%d", num_mess)
                     reached_boundary = True
                     break
 
@@ -622,7 +607,6 @@ class ViberWindow:
             time.sleep(cfg.MESSAGES_PAGE_DELAY)
 
         found.reverse()  # от старых к новым
-        logger.info("get_messages: прочитано %d сообщений", len(found))
         return found
 
     # ------------------------------------------------------------------
@@ -738,12 +722,6 @@ class ViberWindow:
             cfg.ANOTH_MESS_WHITE_TOLERANCE,
         )
         is_group = white < cfg.ANOTH_MESS_WHITE_MIN_PIXELS
-        logger.info(
-            "Лента: белых пикселей в полосе 0..%d = %d (порог %d) -> %s",
-            cfg.ANOTH_MESS_SCAN_X, white, cfg.ANOTH_MESS_WHITE_MIN_PIXELS,
-            "групповой чат, сканируем по ANOTH_MESSGR_SCAN_X" if is_group
-            else "личный чат, сканируем по ANOTH_MESS_SCAN_X",
-        )
         return cfg.ANOTH_MESSGR_SCAN_X if is_group else cfg.ANOTH_MESS_SCAN_X
 
     @retry_forever
@@ -957,7 +935,6 @@ class ViberWindow:
             """Прямоугольники меню на зонде X = клик + dx (ближние к клику первые).
                 Некоторые прямоугольники могут быть ошибочными, точнее покажет уже распознание текста"""
             col = click_x + dx - left
-            print(f"{int(time.time()*1000)} __find_rects {col}, {click_x+dx}") 
             if not 0 <= col < image.width:
                 return []
             min_h = item_h * cfg.MESSAGE_MENU_MIN_ITEMS
@@ -978,9 +955,6 @@ class ViberWindow:
                 edge = min(abs(cy - y0), abs(cy - y1))
                 found.append((edge, left + x0, top + y0, left + x1, top + y1))
             found.sort()
-            print(f"rects-{int(time.time())}:")
-            for _, x0, y0, x1, y1 in found:
-                print(f"{(x0-left, y0-top, x1-left, y1-top)}")
             return [(x0, y0, x1, y1) for _, x0, y0, x1, y1 in found]
 
         
@@ -1020,8 +994,10 @@ class ViberWindow:
 
         logger.warning("%d: Контекстное меню не найдено рядом с точкой (%d, %d) - квадрат %d, %d, %d, %d",
                        int(time.time() * 1000), click_x, click_y, dx0, dy0, dx1, dy1 )
-        if not (imgdbg is None):
-            imgdbg.save(f"{int(time.time() * 1000)}err_find_button_copy.png")
+        if imgdbg is not None:
+            ERRORS_FOLDER.mkdir(exist_ok=True)
+            stamp = datetime.now().strftime("%d%m%Y_%H%M%S_%f")[:-3]
+            imgdbg.save(ERRORS_FOLDER / f"err_find_button_copy_{stamp}.png")
         return None
 
     @staticmethod
@@ -1142,7 +1118,6 @@ class ViberWindow:
         while True:
             for title in cfg.SAVE_CONFIRM_TITLES:
                 if pyautogui.getWindowsWithTitle(title):
-                    logger.info("Файл с таким именем уже есть — подтверждаем замену (%r)", title)
                     time.sleep(cfg.CLICK_SETTLE_DELAY)
                     ScreenAnalyzer.press_key("left")       # Влево -> «Да»
                     time.sleep(cfg.SEND_KEY_DELAY)
@@ -1191,7 +1166,6 @@ class ViberWindow:
             logger.warning("Не удалось определить путь сохранённого файла")
             return ""
 
-        logger.info("Файл сохранён: %s", result)
         return result
 
     @retry_forever
@@ -1220,7 +1194,6 @@ class ViberWindow:
             logger.warning("После «Загрузить» не появился новый файл в %s", folder)
             return ""
         result = str(max(fresh, key=lambda p: p.stat().st_mtime))
-        logger.info("Файл загружен: %s", result)
         return result
 
     # ------------------------------------------------------------------
@@ -1296,7 +1269,6 @@ class ViberWindow:
             time.sleep(cfg.PHOTO_CONFIRM_DELAY)
             ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)
 
-        logger.info("send_file: %s отправлен (фото=%s)", file_path.name, is_photo)
         return True
 
     def type_message(self, text: str) -> None:
@@ -1381,7 +1353,6 @@ class ViberWindow:
     @retry_forever
     def _scroll(self, point: Point, direction: int, amount: int) -> None:
         """Прокрутить колёсиком над точкой окна и дать списку перерисоваться."""
-        logger.info("Прокрутка списка чатов...")
         x, y = self._abs_pnt(point)
         ScreenAnalyzer.scroll_at(x, y, direction, amount)
         time.sleep(cfg.SCROLL_SETTLE_DELAY)
