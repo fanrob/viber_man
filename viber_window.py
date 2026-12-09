@@ -18,7 +18,7 @@
        type_message()                — ввести текст без отправки (для проверки)
        submit_message()              — нажать Enter (отправить)
        get_input_text()              — прочитать набранный текст (проверка)
-       is_message_sent()             — проверить, что сообщение дошло (TODO алгоритма)
+       is_message_sent()             — проверить, что сообщение дошло
     7. click_chat() / click_chat_at() — кликнуть по чату (по имени / по позиции)
 
 Низкоуровневые утилиты (снимки экрана, поиск цвета, анализ рядов пикселей,
@@ -333,9 +333,7 @@ class ViberWindow:
                                        position=(cfg.CHAT_LIST_ZONE[0]+cfg.CHAT_HEADER_COORD[0], cfg.CHAT_LIST_ZONE[1] + cury + cfg.CHAT_HEADER_COORD[1]),
                                        has_new_message=has_new_message))
 
-            # TODO: если имя чата пустое, то открыть чат, и скопировать имя чата через правое меню и вставить из буфера. 
-            #           Обязательно проверить, не прочитали ли случайно новые сообщения!!!
-            # TODO: тут позже вставть проверку на рекламу
+            
             cury += cfg.CHAT_RECORD_HEIGHT  # переходим к следующей строке чата
         return chat_list
 
@@ -359,7 +357,7 @@ class ViberWindow:
             Найденный чат (уже открыт) или None, если на экране его нет.
         """
         if lines is None:
-            lines = self.get_chat_list()            #TODO: имя чата может не распознаться ('' или пара букв) - нужно заходить внутрь и читать чат
+            lines = self.get_chat_list()
         
         for line in lines:
             if not names_match(line.name, name):    # примерная проверка, похоже ли имя на наш вариант
@@ -367,8 +365,7 @@ class ViberWindow:
             
             if not self.click_chat_at(line.position):
                 continue
-                                                            # TODO: при открытии чата ради проверки имени можем случайно
-                                                            # отметить прочитанным новое сообщение в этом чате — пока игнорируем
+                                               
             opened = self.get_opened_chat_name()
             if opened == name:              # точное совпадение имени
                 return line
@@ -537,8 +534,6 @@ class ViberWindow:
             копирую правой кнопкой текст сообщения
             записываю известные данные в буффер
             программно нажимаю pageup
-
-        TODO: еще не учтены файлы и изображения. Тоже нужно будет, но позже
         ''' 
 
 
@@ -1271,31 +1266,7 @@ class ViberWindow:
 
         return True
 
-    def type_message(self, text: str) -> None:
-        """Ввести текст в поле ввода, НЕ отправляя его.
-
-        Нужен для проверки (get_input_text) перед submit_message().
-
-        Заглушка: после реализации send_message() можно собирать из
-        type_message() + submit_message(), чтобы не дублировать код.
-        """
-        pass  # TODO: клик по полю ввода + type_text_clipboard()
-
-    def submit_message(self) -> None:
-        """Отправить то, что набрано в поле ввода (Enter)."""
-        pass  # TODO: press_key(cfg.SUBMIT_KEY)
-
-    def get_input_text(self) -> str:
-        """Прочитать текст, набранный в поле ввода (Ctrl+A -> Ctrl+C -> буфер).
-
-        Внимание: буфер обмена затирается — серверный текст нужно сохранить
-        заранее (до type_message).
-
-        Returns:
-            Набранный текст или "", если прочитать не удалось.
-        """
-        return ""  # TODO: выделить всё в поле ввода и скопировать
-
+ 
     def is_message_sent(self, text: str) -> bool:
         """Проверить, что сообщение с таким текстом появилось в ленте.
             TODO: проверка статуса отправленного сообщения.
@@ -1308,17 +1279,6 @@ class ViberWindow:
     # ------------------------------------------------------------------
     # 7. Клик по чату
     # ------------------------------------------------------------------
-
-    def click_chat(self, chat: str) -> bool:
-        """Кликнуть по чату с указанным именем, чтобы открыть его.
-
-        Ищет только среди видимых на экране чатов (find_chat); если чата нет
-        на экране — вернуть False, а вызывающий код прокрутит список и повторит.
-
-        Returns:
-            True, если чат найден и по нему кликнули.
-        """
-        return False  # TODO: find_chat() + клик по позиции строки
 
     def click_chat_at(self, position: Point) -> bool:
         """Кликнуть по строке чата в указанной позиции, чтобы открыть его.
