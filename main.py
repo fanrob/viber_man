@@ -345,26 +345,36 @@ if __name__ == "__main__":
                                 if message.text.strip():
                                     remember(conn, chat_name, message.text)
                                 continue
-                            if not message.text.strip():
-                                logger.warning(
-                                    "Пустое сообщение из чата %r пропущено "
-                                    "(вложения API не принимает)",
-                                    chat_name,
-                                )
-                                continue
-                            if Path(message.text).is_file():
-                                # фото/файл клиента → POST /attachments;
-                                # список на случай нескольких фото в сообщении
+                            if message.is_file:
+                                # фото/файл клиента: get_messages уже скачал
+                                # его на диск и пометил is_file — на сервер
+                                # уходит файлом (POST /attachments), путём
+                                # по серверу текст не ездит
+                                file_path = Path(message.text)
+                                if not file_path.is_file():
+                                    logger.warning(
+                                        "Файл %s из чата %s не найден на диске "
+                                        "— в очередь не поставлен",
+                                        message.text, chat_name,
+                                    )
+                                    continue
                                 logger.info(
                                     "Сохранено фото/видео/файл из чата %s "
                                     "в файл %s",
-                                    chat_name, Path(message.text).name,
+                                    chat_name, file_path.name,
                                 )
                                 queue_files(
                                     conn, chat_name, [message.text],
                                     message.time,
                                 )
                                 remember(conn, chat_name, message.text)
+                                continue
+                            if not message.text.strip():
+                                logger.warning(
+                                    "Пустое сообщение из чата %r пропущено "
+                                    "(вложения API не принимает)",
+                                    chat_name,
+                                )
                                 continue
                             queue_incoming(
                                 conn, chat_name, message.text, message.time
