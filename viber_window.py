@@ -67,9 +67,11 @@ class ChatEntry(NamedTuple):
 class Message(NamedTuple):
     """Сообщение в ленте открытого чата."""
 
-    text: str                # текст сообщения
+    text: str                # текст сообщения или путь к скачанному файлу
     time: datetime | None    # разобранное время (None, если не распознано)
     is_mine: bool = False    # True — моё сообщение, False — сообщение собеседника
+    is_file: bool = False    # True — text это путь к фото/файлу на диске,
+                             # отправлять его на сервер нужно файлом, не текстом
 
 
 class _MessageSegment(NamedTuple):
@@ -525,7 +527,10 @@ class ViberWindow:
             known_texts: тексты ранее прочитанных сообщений этого чата —
                 чтение останавливается на первом совпадении (снизу вверх).
         Returns:
-            Список сообщений (text + time + от кого), от старых к новым.
+            Список сообщений (text + time + от кого + is_file), от старых к
+            новым. У файловых сообщений (фото/видео/файл) text — путь к
+            скачанному файлу на диске, is_file=True: отправлять его на сервер
+            нужно файлом (см. main.queue_files), а не текстом.
         """
 
         '''
@@ -543,11 +548,12 @@ class ViberWindow:
             если время уже ранее, чем на входе функции, то прерываю цикл
             если текст совпал с ранее прочитанным (known_texts) — прерываю цикл
             если встретил моё сообщение — включаю его и прерываю цикл
-            копирую правой кнопкой текст сообщения
+            копирую правой кнопкой сообщение; если пункт меню файловый
+            («Сохранить как»/«Загрузить») — скачиваю файл на диск, проверяю,
+            что он реально сохранился, и помечаю сообщение is_file
             записываю известные данные в буффер
             программно нажимаю pageup
 
-        TODO: еще не учтены файлы и изображения. Тоже нужно будет, но позже
         ''' 
 
 
@@ -582,7 +588,21 @@ class ViberWindow:
                     reached_boundary = True
                     break
 
-                text = self._copy_message_text(seg)
+                text, is_file = self._copy_message_text(seg)
+
+                if is_file:
+                    # фото/файл: путь из окна сохранения нужно подтвердить на
+                    # диске — файл мог ещё записываться или сохраниться под
+                    # другим именем. Не готов — сообщение НЕ включаем и НЕ
+                    # запоминаем, чтобы прочитать его повторно в следующем цикле
+                    text, fail_reason = self._wait_for_saved_file(text)
+                    if not text:
+                        logger.warning(
+                            "Файл из чата не удалось сохранить (%s) — "
+                            "сообщение будет прочитано повторно",
+                            fail_reason,
+                        )
+                        continue
 
                 # Граница «уже прочитано»: текст совпал с ранее прочитанным
                 # сообщением этого чата — старше читать не нужно
@@ -594,7 +614,9 @@ class ViberWindow:
                     key = (text, msg_time, seg.is_mine)
                     if key not in seen:
                         seen.add(key)
-                        found.append(Message(text=text, time=msg_time, is_mine=seg.is_mine))
+                        found.append(Message(text=text, time=msg_time,
+                                             is_mine=seg.is_mine,
+                                             is_file=is_file))
                         num += 1
 
                 # Граница «моё сообщение»: включаем его в результат и
@@ -1034,7 +1056,7 @@ class ViberWindow:
         return None
 
     @retry_forever
-    def _copy_message_text(self, seg: _MessageSegment) -> str:
+    def _copy_message_text(self, seg: _MessageSegment) -> Tuple[str, bool]:
         """Скопировать сообщение: правый клик -> пункт меню -> результат.
 
         Обрабатываются все пункты контекстного меню:
@@ -1046,7 +1068,9 @@ class ViberWindow:
                 к новому файлу в папке загрузок (см. _find_downloaded_file).
 
         Returns:
-            Текст сообщения, ссылка, путь к файлу или "", если не удалось.
+            (текст, is_file): is_file=True — пункт меню был файловым
+            («Сохранить как» / «Загрузить»), первое значение это путь
+            к скачанному фото/файлу, а не текст сообщения.
         """
         offset = cfg.MY_MESS_COPY_OFFSET if seg.is_mine else cfg.ANOTH_MESS_COPY_OFFSET
         x = seg.scan_x + offset[0]
@@ -1065,7 +1089,7 @@ class ViberWindow:
             ScreenAnalyzer.press_key("esc")  # закрыть меню
             logger.warning("Не удалось скопировать сообщение в точке (%d, %d): пункт меню не найден",
                            x, y)
-            return ""
+            return "", False
 
         menu_xmin, menu_ymax, menu_width, item_height, item_text = found
         clicked_at = time.time()  # момент нажатия пункта (нужен для «Загрузить»)
@@ -1074,11 +1098,11 @@ class ViberWindow:
 
         # файловое сообщение: «Сохранить как» -> окно сохранения Windows
         if cfg.MESSAGE_SAVE_AS_TEXT.lower() in item_text.lower():
-            return self._save_file_via_dialog()
+            return self._save_file_via_dialog(), True
 
         # «Загрузить» -> файл появится в папке загрузок без окна сохранения
         if cfg.MESSAGE_DOWNLOAD_TEXT.lower() in item_text.lower():
-            return self._find_downloaded_file(clicked_at)
+            return self._find_downloaded_file(clicked_at), True
 
         # «Копировать сообщение» и «Копировать ссылку»: пункт уже нажат,
         # результат (текст или ссылка) уже лежит в буфере обмена
@@ -1088,7 +1112,38 @@ class ViberWindow:
         text = ScreenAnalyzer.get_clipboard_text().strip()
         if not text:
             logger.warning("Не удалось скопировать %r в точке (%d, %d)", item_text, x, y)
-        return text
+        return text, False
+
+    @staticmethod
+    def _wait_for_saved_file(path: str, timeout: float = 3.0) -> Tuple[str, str]:
+        """Подтвердить, что файл после «Сохранить как»/«Загрузить» есть на диске.
+
+        Окно сохранения отдаёт путь сразу после Enter, но файл может ещё
+        записываться (видео) либо сохраниться под другим именем (замена,
+        «(1)») — тогда путь из диалога не существует, и отдавать его дальше
+        нельзя: сообщение уехало бы на сервер текстом с путём вместо файла.
+
+        Args:
+            path: путь из _save_file_via_dialog / _find_downloaded_file.
+            timeout: сколько секунд ждать появления файла на диске.
+
+        Returns:
+            (путь, "") — файл на диске и с расширением, его можно отдавать
+            дальше; ("", причина) — файл не готов, сообщение надо прочитать
+            повторно.
+        """
+        if not path:
+            return "", "имя файла не получено"
+        file_path = Path(path)
+        deadline = time.monotonic() + timeout
+        while True:
+            if file_path.is_file():
+                if file_path.suffix:
+                    return str(file_path), ""
+                return "", f"у файла нет расширения ({file_path.name})"
+            if time.monotonic() >= deadline:
+                return "", f"файл не появился на диске ({path})"
+            time.sleep(0.2)
 
     @retry_forever
     def _save_file_via_dialog(self) -> str:
