@@ -37,7 +37,7 @@ import pytesseract
 
 import viber_config as cfg
 from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract
-from retry import ERRORS_FOLDER, retry_forever
+from retry import retry_forever, save_error_screenshot
 from viber_config import CHAT_LIST_HOLIDAY_FIELD, CORRECTION_X, CORRECTION_Y, MESSAGES_SCROLL_BUTTON_ZONE, NEW_MESSAGES_ZONE, Point
 
 import logging
@@ -1061,8 +1061,7 @@ class ViberWindow:
         else:
             dx = cfg.MESSAGE_MENU_AN_OFFSET
 
-        imgdbg = None
-        dx0, dy0, dx1, dy1 = 0,0,0,0
+        dx0, dy0, dx1, dy1 = 0, 0, 0, 0
         for x0, y0, x1, y1 in find_rects(dx):
             dx0, dy0, dx1, dy1 = x0, y0, x1, y1
             text = ScreenAnalyzer.get_text_in_region(x0, y0, x1 - x0, y1 - y0)
@@ -1075,7 +1074,6 @@ class ViberWindow:
                 logger.debug("Меню (%d,%d)-(%d,%d), строк %d, пункт %d",
                                 x0, y0, x1, y1, len(rows), target)
                 return x0, row_bottom, x1 - x0, item_h, rows[target]
-            imgdbg = ScreenAnalyzer.capture_region(x0, y0, x1 - x0, y1 - y0)
         # ни пунктов копирования, ни похожего на меню текста —
         # похоже на текст сообщения, а не на меню
         # if not rows or not all(len(r) <= cfg.MESSAGE_MENU_MAX_ITEM_TEXT_LEN
@@ -1092,10 +1090,15 @@ class ViberWindow:
 
         logger.warning("%d: Контекстное меню не найдено рядом с точкой (%d, %d) - квадрат %d, %d, %d, %d",
                        int(time.time() * 1000), click_x, click_y, dx0, dy0, dx1, dy1 )
-        if imgdbg is not None:
-            ERRORS_FOLDER.mkdir(exist_ok=True)
-            stamp = datetime.now().strftime("%d%m%Y_%H%M%S_%f")[:-3]
-            imgdbg.save(ERRORS_FOLDER / f"err_find_button_copy_{stamp}.png")
+        # скрин ВСЕГО экрана: рамкой обводится последний проверенный
+        # прямоугольник меню, а если меню так и не нашлось — квадрат
+        # вокруг точки клика
+        if dx0 or dy0 or dx1 or dy1:
+            region = (dx0, dy0, dx1 - dx0, dy1 - dy0)
+        else:
+            region = (click_x - 60, click_y - 60, 120, 120)
+        save_error_screenshot("ViberWindow._find_button_copy",
+                              "menu_not_found", region)
         return None
 
     @staticmethod
@@ -1183,12 +1186,12 @@ class ViberWindow:
 
     @staticmethod
     def _wait_for_saved_file(path: str, timeout: float = 3.0) -> Tuple[str, str]:
-        """Подтвердить, что файл после «Сохранить как»/«Загрузить» есть на диске.
+        """Последняя проверка: файл после «Сохранить как»/«Загрузить» на диске.
 
-        Окно сохранения отдаёт путь сразу после Enter, но файл может ещё
-        записываться (видео) либо сохраниться под другим именем (замена,
-        «(1)») — тогда путь из диалога не существует, и отдавать его дальше
-        нельзя: сообщение уехало бы на сервер текстом с путём вместо файла.
+        _resolve_saved_file уже ждёт появления файла в папке, но путь может
+        оказаться негодным и по другой причине (нет расширения, файл удалили
+        между операциями) — отдавать дальше нельзя: сообщение уехало бы на
+        сервер текстом с путём вместо файла.
 
         Args:
             path: путь из _save_file_via_dialog / _find_downloaded_file.
@@ -1220,10 +1223,12 @@ class ViberWindow:
             1) ждём появления окна сохранения (константа SAVE_DIALOG_WAIT);
             2) копируем из выделенного в нём поля имени файла его содержимое
                (Ctrl+C) — это и есть имя сохраняемого файла;
-            3) программно нажимаем Enter (сохранить);
-            4) если файл с таким именем уже есть — подтверждаем замену
+            3) делаем снимок папки (см. _snapshot_folder) — по нему потом
+               найдём именно появившийся/перезаписанный файл;
+            4) программно нажимаем Enter (сохранить);
+            5) если файл с таким именем уже есть — подтверждаем замену
                (см. _confirm_save_replace: Влево, затем Enter);
-            5) возвращаем полный путь к файлу (см. _resolve_saved_file).
+            6) возвращаем полный путь к файлу (см. _resolve_saved_file).
 
         Returns:
             Путь к сохранённому файлу или "", если определить его не удалось.
@@ -1233,9 +1238,22 @@ class ViberWindow:
         time.sleep(cfg.SEND_KEY_DELAY)
         file_name = ScreenAnalyzer.get_clipboard_text().strip()  # "" — не скопировалось
 
+        baseline = self._snapshot_folder()        # папка ДО Enter
         ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter = сохранить
         self._confirm_save_replace()              # вдруг файл уже существует
-        return self._resolve_saved_file(file_name)
+        return self._resolve_saved_file(file_name, baseline)
+
+    @staticmethod
+    def _snapshot_folder() -> dict[str, float]:
+        """Снимок SAVE_FOLDER до сохранения: имя файла -> mtime.
+
+        Файл, появившийся после снимка либо с изменившимся mtime
+        (перезапись старого), — это и есть результат сохранения.
+        """
+        folder = cfg.SAVE_FOLDER
+        if not folder.is_dir():
+            return {}
+        return {p.name: p.stat().st_mtime for p in folder.iterdir() if p.is_file()}
 
     @retry_forever
     def _confirm_save_replace(self) -> None:
@@ -1259,45 +1277,61 @@ class ViberWindow:
                 return  # окна подтверждения не было — файл уникален
             time.sleep(0.2)
 
-    def _resolve_saved_file(self, file_name: str) -> str:
-        """Полный путь файла, который только что сохранили в SAVE_FOLDER.
+    def _resolve_saved_file(self, file_name: str,
+                            baseline: dict[str, float]) -> str:
+        """Путь файла, который только что сохранили в SAVE_FOLDER.
 
-        Имя из окна сохранения может прийти с расширением или без, поэтому
-        расширение вычисляется по самому файлу: в папке ищем файл с таким
-        именем (имя целиком или имя без расширения); если совпадений несколько
-        — берём самый свежий по дате изменения (только что сохранённый).
-        Если имя узнать не удалось — возвращаем самый свежий файл папки.
+        Имя из окна сохранения может прийти БЕЗ расширения (в буфер обмена
+        копируется имя, а файл записывается с расширением), поэтому файл
+        ищем и по полному имени, и по имени без расширения (path.stem).
+
+        Запись файла на диск не мгновенна, поэтому папка сканируется до
+        SAVE_RESOLVE_WAIT секунд, пока не появится файл, изменившийся
+        относительно baseline (снимок папки ДО нажатия Enter): появился
+        новый либо перезаписан старый — это и есть сохранённый файл, даже
+        если имя из диалога немного не совпало.
+
+        Args:
+            file_name: имя из окна сохранения (может быть без расширения).
+            baseline: снимок папки до Enter (см. _snapshot_folder).
 
         Returns:
-            Путь к файлу (str) или "", если файл найти не удалось.
+            Путь к СУЩЕСТВУЮЩЕМУ файлу либо "". Фантомный путь («файла ещё
+            нет на диске — путь как есть») больше не возвращается: его не
+            находил бы get_messages, и сообщение уезжало бы на сервер
+            текстом с путём вместо файла.
         """
         folder = cfg.SAVE_FOLDER
         if not folder.is_dir():
             logger.warning("Папка сохранения не найдена: %s", folder)
             return ""
 
-        wanted = file_name.lower()
-        matches: List[Path] = []
-        newest: Path | None = None
-        for path in folder.iterdir():
-            if not path.is_file():
-                continue
-            if newest is None or path.stat().st_mtime > newest.stat().st_mtime:
-                newest = path
-            if wanted and (path.name.lower() == wanted or path.stem.lower() == wanted):
-                matches.append(path)
+        wanted = file_name.strip().lower()
+        deadline = time.monotonic() + cfg.SAVE_RESOLVE_WAIT
+        while True:
+            matches: List[Path] = []  # изменившиеся и совпавшие с именем
+            changed: List[Path] = []  # все изменившиеся после baseline
+            for path in folder.iterdir():
+                if not path.is_file():
+                    continue
+                if baseline.get(path.name, -1.0) == path.stat().st_mtime:
+                    continue  # файл не менялся — не тот, что сохраняли
+                changed.append(path)
+                if wanted and (path.name.lower() == wanted
+                               or path.stem.lower() == wanted):
+                    matches.append(path)
 
-        if matches:
-            result = str(max(matches, key=lambda p: p.stat().st_mtime))
-        elif not file_name and newest is not None:
-            result = str(newest)  # имя не скопировалось — берём последний файл
-        elif file_name:
-            result = str(folder / file_name)  # файла ещё нет на диске — путь как есть
-        else:
-            logger.warning("Не удалось определить путь сохранённого файла")
-            return ""
+            pool = matches or changed
+            if pool:
+                # при нескольких — самый свежий (только что записанный)
+                return str(max(pool, key=lambda p: p.stat().st_mtime))
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
 
-        return result
+        logger.warning("Сохранённый файл не найден в %s за %.0f с (имя из диалога: %r)",
+                       folder, cfg.SAVE_RESOLVE_WAIT, file_name)
+        return ""
 
     @retry_forever
     def _find_downloaded_file(self, clicked_at: float) -> str:

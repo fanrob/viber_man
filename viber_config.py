@@ -227,9 +227,11 @@ MESSAGE_COPY_FALLBACK_ROW_MY = 3
 
 MESSAGE_SAVE_AS_TEXT = "Сохранить как"  # пункт меню, открывающий окно сохранения Windows
 MESSAGE_DOWNLOAD_TEXT = "Загрузить"     # пункт меню: скачать файл без окна сохранения
-SAVE_FOLDER: Path = Path.home() / "Downloads"  # стандартный путь сохранения файлов (папка «Загрузки»)
+SAVE_FOLDER: Path = Path(r"c:\Users\56\Documents\ViberDownloads")  # стандартный путь сохранения файлов (папка «Загрузки»)
 SAVE_DIALOG_WAIT = 5.0   # сколько ждать появления окна сохранения Windows, сек
 SAVE_CONFIRM_WAIT = 2.0  # сколько проверять наличие окна «файл уже существует», сек
+SAVE_RESOLVE_WAIT = 5.0  # сколько сканировать папку после Enter, пока не появится
+                         # сохранённый файл (запись на диск не мгновенная), сек
 # заголовки окна подтверждения замены уже существующего файла (рус./англ. Windows)
 SAVE_CONFIRM_TITLES = ("Подтвердить замену", "Подтвердить сохранение",
                        "Confirm Save As", "Confirm Save")
