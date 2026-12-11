@@ -21,6 +21,15 @@
        is_message_sent()             — проверить, что сообщение дошло
     7. click_chat() / click_chat_at() — кликнуть по чату (по имени / по позиции)
 
+    Входящий звонок (звонок может прийти в любой момент):
+        ensure_no_call()          — проверить экран и обработать звонок (ставить
+                                    перед ключевыми действиями с окном)
+        handle_incoming_call()    — отклонить звонок, закрыть экран
+                                    «Вызов завершён», вернуть размер окна
+        has_incoming_call()       — висит ли диалог входящего звонка
+        has_call_ended_screen()   — висит ли экран «Вызов завершён»
+        restore_window_size()     — вернуть окну стандартный размер
+
 Низкоуровневые утилиты (снимки экрана, поиск цвета, анализ рядов пикселей,
 скролл, клики, ввод, буфер обмена) — в модуле ocr_screen; координаты, цвета и
 задержки — в viber_config.
@@ -36,7 +45,7 @@ import pyautogui
 import pytesseract
 
 import viber_config as cfg
-from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract
+from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract, set_call_guard
 from retry import retry_forever, save_error_screenshot
 from viber_config import CHAT_LIST_HOLIDAY_FIELD, CORRECTION_X, CORRECTION_Y, MESSAGES_SCROLL_BUTTON_ZONE, NEW_MESSAGES_ZONE, Point
 
@@ -135,6 +144,13 @@ class ViberWindow:
 
     def __init__(self, title: str = cfg.WINDOW_TITLE) -> None:
         self.title = title
+        # True — внутри обработки входящего звонка (защита от рекурсии:
+        # клики обработки не должны снова вызывать проверку звонка)
+        self._handling_call = False
+        # Каждый клик/ввод/скролл через ScreenAnalyzer сначала спрашивает
+        # про звонок (см. ensure_no_call) — действие не выполнится, пока
+        # звонок висит на экране
+        set_call_guard(self.ensure_no_call)
 
     # ------------------------------------------------------------------
     # Окно
@@ -146,6 +162,8 @@ class ViberWindow:
         window = self._window()
         ScreenAnalyzer.activate_window(window)
         time.sleep(cfg.WINDOW_ACTIVATE_DELAY)
+        # окно уже на переднем плане — диалог звонка видно точно
+        self.ensure_no_call()
 
     @retry_forever
     def _window(self):
@@ -187,6 +205,7 @@ class ViberWindow:
     @retry_forever
     def close_holiday(self):
         #проверяем что есть полоска с днюхой и кликаем по закрытию
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         color_matches = ScreenAnalyzer.has_color_in_region(
             *self._absolute_zone(CHAT_LIST_HOLIDAY_FIELD),
             cfg.HOLIDAY_COLOR,
@@ -207,6 +226,7 @@ class ViberWindow:
         по кнопке закрытия BUTTON_CLOSE_NOT_IN_CONTACTS и ждём стандартную
         паузу NOT_IN_CONTACTS_CLOSE_DELAY, чтобы уведомление исчезло.
         """
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         color_matches = ScreenAnalyzer.has_color_in_region(
             *self._absolute_zone(cfg.NOT_IN_CONTACTS_ZONE),
             cfg.NOT_IN_CONTACTS_COLOR,
@@ -217,6 +237,245 @@ class ViberWindow:
             x, y = self._abs_pnt(cfg.BUTTON_CLOSE_NOT_IN_CONTACTS)
             ScreenAnalyzer.click_in_place(x, y)
             time.sleep(cfg.NOT_IN_CONTACTS_CLOSE_DELAY)
+
+    # ------------------------------------------------------------------
+    # Входящий звонок (звонок может прийти в любой момент)
+    # ------------------------------------------------------------------
+
+    def _call_zone(self) -> Tuple[int, int, int, int]:
+        """Зона поиска диалога звонка в координатах окна.
+
+        Диалог лежит поверх списка чатов и ленты сообщений и может
+        сдвигаться при изменении ширины окна, поэтому зона тянется от
+        CALL_ZONE_X почти до правого края окна (правая и нижняя границы
+        считаются по текущему размеру окна и не выходят за него).
+        """
+        _, _, win_w, win_h = self._window_rect()
+        right = win_w - cfg.CORRECTION_X    # правый край содержимого окна
+        bottom = win_h - cfg.CORRECTION_Y   # низ содержимого окна
+        x0 = min(cfg.CALL_ZONE_X, right - 1)
+        y0 = min(cfg.CALL_ZONE_TOP, bottom - 1)
+        return (x0, y0,
+                max(1, right - x0),
+                max(1, min(cfg.CALL_ZONE_BOTTOM, bottom) - y0))
+
+    @retry_forever
+    def _decline_button(self) -> Point | None:
+        """Экранные координаты центра красной кнопки «Отклонить», если она есть.
+
+        Диалог звонка распознаётся по двум признакам в одной зоне:
+            * крупная заливка тёмно-серым (фон диалога) — не даёт сработать
+              на красные картинки/логотипы в чате;
+            * красная кнопка нужного размера (кружок ~44x44 px) — именно по
+              ней кликаем, «принять» нажать нельзя.
+
+        Returns:
+            (x, y) центра кнопки в координатах экрана либо None, если звонка
+            нет.
+        """
+        x, y, w, h = self._absolute_zone(self._call_zone())
+        if ScreenAnalyzer.count_color_pixels_in_region(
+            x, y, w, h, cfg.CALL_BG_COLOR, cfg.CALL_BG_COLOR_TOLERANCE
+        ) < cfg.CALL_BG_MIN_PIXELS:
+            return None
+        bbox = ScreenAnalyzer.find_color_bbox_in_region(
+            x, y, w, h, cfg.CALL_DECLINE_COLOR,
+            cfg.CALL_DECLINE_COLOR_TOLERANCE, cfg.CALL_DECLINE_MIN_PIXELS,
+        )
+        if bbox is None:
+            return None
+        bx, by, bw, bh = bbox
+        if not (cfg.CALL_DECLINE_MIN_SIZE <= bw <= cfg.CALL_DECLINE_MAX_SIZE
+                and cfg.CALL_DECLINE_MIN_SIZE <= bh <= cfg.CALL_DECLINE_MAX_SIZE):
+            logger.debug("Звонок: красная область %dx%d в зоне диалога — не кнопка",
+                         bw, bh)
+            return None
+        return x + bx + bw // 2, y + by + bh // 2
+
+    @retry_forever
+    def has_incoming_call(self) -> bool:
+        """Висит ли диалог входящего звонка (тёмное окно с красной кнопкой)."""
+        return self._decline_button() is not None
+
+    @retry_forever
+    def _call_ended_zone(self) -> Tuple[int, int, int, int]:
+        """Зона чёрной панели экрана «Вызов завершён» в координатах окна.
+
+        Панель занимает почти всю ленту сообщений и упирается в правый край
+        окна, поэтому зона — прямоугольник шириной CALL_ENDED_BOX_WIDTH у
+        правого края; границы считаются по текущему размеру окна и не выходят
+        за него.
+        """
+        _, _, win_w, win_h = self._window_rect()
+        right = win_w - cfg.CORRECTION_X    # правый край содержимого окна
+        bottom = win_h - cfg.CORRECTION_Y   # низ содержимого окна
+        x0 = max(0, right - cfg.CALL_ENDED_BOX_WIDTH)
+        y0 = cfg.CALL_ENDED_BOX_TOP
+        return (x0, y0,
+                right - x0,
+                max(1, min(y0 + cfg.CALL_ENDED_BOX_HEIGHT, bottom) - y0))
+
+    @retry_forever
+    def _call_ended_circle_zone(self) -> Tuple[int, int, int, int]:
+        """Бокс вокруг центра крестика экрана «Вызов завершён» (координаты окна)."""
+        _, _, win_w, win_h = self._window_rect()
+        cx = win_w - cfg.CORRECTION_X - cfg.CALL_ENDED_CLOSE_OFFSET_X
+        cy = cfg.CALL_ENDED_CLOSE_Y
+        half = cfg.CALL_ENDED_CIRCLE_HALF
+        x0, y0 = max(0, cx - half), max(0, cy - half)
+        x1 = min(win_w - cfg.CORRECTION_X, cx + half)
+        y1 = min(win_h - cfg.CORRECTION_Y, cy + half)
+        return (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+    @retry_forever
+    def _call_ended_close_point(self) -> Point:
+        """Точка клика по крестику экрана «Вызов завершён» (координаты окна)."""
+        _, _, win_w, _ = self._window_rect()
+        return (win_w - cfg.CORRECTION_X - cfg.CALL_ENDED_CLOSE_OFFSET_X,
+                cfg.CALL_ENDED_CLOSE_Y)
+
+    @retry_forever
+    def has_call_ended_screen(self) -> bool:
+        """Висит ли экран «Вызов завершён» (чёрная панель + крестик справа сверху).
+
+        Оба признака обязательны (см. cfg.CALL_ENDED_*):
+            1) большой прямоугольник у правого края окна почти весь чёрный —
+               в обычном чате эта область светлая, поэтому на чат не
+               срабатываем;
+            2) в боксе вокруг крестика много тёмного фона и видны светлые
+               пиксели самого крестика — кликнуть есть куда (иначе клик по
+               светлой шапке мог бы уйти в пустоту или на кнопку звонка).
+
+        Returns:
+            True — экран «Вызов завершён» висит на окне.
+        """
+        # 1) чёрная панель у правого края окна
+        x, y, w, h = self._absolute_zone(self._call_ended_zone())
+        black = ScreenAnalyzer.count_color_pixels_in_region(
+            x, y, w, h,
+            cfg.CALL_ENDED_BLACK_COLOR, cfg.CALL_ENDED_BLACK_TOLERANCE,
+        )
+        if black < w * h * cfg.CALL_ENDED_MIN_BLACK_RATIO:
+            return False
+        # 2) крестик в кружке: тёмный фон вокруг и светлые пиксели крестика
+        x, y, w, h = self._absolute_zone(self._call_ended_circle_zone())
+        image = ScreenAnalyzer.capture_region(x, y, w, h)
+        dark = ScreenAnalyzer.color_mask(
+            image, cfg.CALL_ENDED_BLACK_COLOR, cfg.CALL_ENDED_BLACK_TOLERANCE
+        ).histogram()[255]
+        if dark < w * h * cfg.CALL_ENDED_MIN_DARK_RATIO:
+            return False
+        bright = ScreenAnalyzer.color_mask(
+            image, (255, 255, 255), 255 - cfg.CALL_ENDED_BRIGHT_LEVEL
+        ).histogram()[255]
+        return bright >= cfg.CALL_ENDED_MIN_BRIGHT
+
+    @retry_forever
+    def restore_window_size(self) -> bool:
+        """Вернуть окну стандартный размер (cfg.WINDOW_WIDTH x WINDOW_HEIGHT).
+
+        Во время звонка Viber может изменить размер окна — тогда координаты
+        из конфига перестают совпадать с экраном, поэтому после обработки
+        звонка размер восстанавливается.
+
+        Returns:
+            True — размер был нестандартный и окно перестало; False — размер
+            и так подходил.
+        """
+        window = self._window()
+        if window.isMaximized:
+            window.restore()
+            time.sleep(cfg.WINDOW_ACTIVATE_DELAY)
+            window = self._window()
+        if (abs(window.width - cfg.WINDOW_WIDTH) <= cfg.WINDOW_SIZE_TOLERANCE
+                and abs(window.height - cfg.WINDOW_HEIGHT) <= cfg.WINDOW_SIZE_TOLERANCE):
+            return False
+        logger.info("Окно Viber %dx%d — возвращаю стандартный размер %dx%d",
+                    window.width, window.height,
+                    cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT)
+        window.resizeTo(cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT)
+        time.sleep(cfg.CLICK_SETTLE_DELAY)
+        return True
+
+    def handle_incoming_call(self) -> bool:
+        """Отклонить входящий звонок и убрать его следы с экрана.
+
+        Алгоритм:
+            1) нажать красную кнопку «Отклонить» (клик всегда приходится в
+               центр именно красной кнопки — «принять» нажать нельзя);
+            2) дождаться экрана «Вызов завершён» и нажать крестик в кружке
+               справа сверху — снова будет виден чат;
+            3) вернуть окну стандартный размер (см. restore_window_size).
+
+        Пока идёт обработка, флаг _handling_call запрещает вложенные вызовы:
+        клики обработки не должны снова запускать проверку звонка.
+
+        Returns:
+            True — звонок (или его остатки) был обработан;
+            False — обработка уже идёт (повторный вызов) либо делать нечего.
+        """
+        if self._handling_call:  # уже внутри обработки — рекурсии быть не должно
+            return False
+        self._handling_call = True
+        try:
+            return self._handle_call_impl()
+        finally:
+            self._handling_call = False
+
+    def _handle_call_impl(self) -> bool:
+        """Тело обработки звонка (см. handle_incoming_call)."""
+        handled = False
+
+        # 1) отклоняем звонок
+        for attempt in range(1, cfg.CALL_MAX_DECLINE_ATTEMPTS + 1):
+            point = self._decline_button()
+            if point is None:
+                break
+            logger.info("Входящий звонок — нажимаю красную кнопку «Отклонить» "
+                        "(попытка %d)", attempt)
+            ScreenAnalyzer.click_in_place(*point)
+            time.sleep(cfg.CALL_DECLINE_DELAY)
+            handled = True
+
+        # 2) экран «Вызов завершён»: ждём его появления, потом закрываем крестиком
+        deadline = time.time() + cfg.CALL_ENDED_WAIT
+        while not self.has_call_ended_screen():
+            if time.time() >= deadline:
+                break
+            time.sleep(cfg.CALL_ENDED_POLL_INTERVAL)
+        for attempt in range(1, cfg.CALL_MAX_CLOSE_ATTEMPTS + 1):
+            if not self.has_call_ended_screen():
+                break
+            logger.info("Экран «Вызов завершён» — нажимаю крестик (попытка %d)",
+                        attempt)
+            ScreenAnalyzer.click_in_place(
+                *self._abs_pnt(self._call_ended_close_point())
+            )
+            time.sleep(cfg.CALL_CLICK_DELAY)
+            handled = True
+
+        # 3) возвращаем размер окна
+        if self.restore_window_size():
+            handled = True
+        return handled
+
+    def ensure_no_call(self) -> bool:
+        """Проверить экран на входящий звонок и обработать его, если он есть.
+
+        Ставится перед ключевыми действиями с окном (клик, ввод, скролл):
+        звонок может прийти в любой момент, и без проверки клик ушёл бы в
+        пустоту либо мог попасть на кнопку «Принять вызов» — экран в это
+        время занят диалогом звонка.
+
+        Returns:
+            True — звонок был обработан; False — звонка не было (обработка
+            уже идёт — вложенный вызов).
+        """
+        if self._handling_call:  # уже внутри обработки — рекурсии быть не должно
+            return False
+        if not (self.has_incoming_call() or self.has_call_ended_screen()):
+            return False
+        return self.handle_incoming_call()
 
     # ------------------------------------------------------------------
     # Обновление Viber (фиолетовая полоса «Доступно обновление!» сверху)
@@ -271,6 +530,7 @@ class ViberWindow:
             True — полоса обновления была и по ней кликнули;
             False — полосы не было, работаем как обычно.
         """
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         if not self.has_update_button():
             return False
         logger.info(
@@ -352,7 +612,7 @@ class ViberWindow:
         color2 — фон открытого чата) к аватару.
 
         """
-        
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         self.close_holiday()  #закрыть поле с днюхами, если оно есть
 
         #сдвинуть мышку вправо, чтобы не мешала сканированию списка чатов
@@ -508,6 +768,7 @@ class ViberWindow:
         Returns:
             Имя открытого чата или "", если получить не удалось.
         """
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         #ScreenAnalyzer.move_mouse_to(*self._abs_pnt(cfg.OPENED_CHAT_NAME_POINT), duration=0.2)
         ScreenAnalyzer.click_in_place(*self._abs_pnt((cfg.OPENED_CHAT_NAME_POINT[0]-1,
                                                             cfg.OPENED_CHAT_NAME_POINT[1]-1)), button="right")
@@ -527,11 +788,13 @@ class ViberWindow:
     @retry_forever
     def scroll_chats(self, direction: int, amount: int = cfg.SCROLL_AMOUNT) -> None:
         """Прокрутить список чатов вверх/вниз (колёсико над списком чатов)."""
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         self._scroll(cfg.CHATS_SCROLL_POINT, direction, amount)
 
     @retry_forever
     def scroll_chats_to_up(self):
         #проверить, что кнопка вверх списка чатов видна (т.е. список не прокручен до верха)
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         x, y, width, height = self._absolute_zone(cfg.BUTTON_UP_ZONE)
         if ScreenAnalyzer.has_color_in_region(
             x, y, width, height,
@@ -554,12 +817,14 @@ class ViberWindow:
     def scroll_messages(self, direction: int, amount: int = cfg.SCROLL_AMOUNT) -> None:
         """Прокрутить ленту сообщений вверх/вниз (колёсико над лентой).
         direction: 1 — прокрутить вверх, -1 — вниз."""
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         self._scroll(cfg.MESSAGES_SCROLL_POINT, direction, amount)
 
     @retry_forever
     def scroll_messages_to_bottom(self) -> None:
         """Поставить ленту в самый конец нажатием кнопки «вниз до конца»."""
 
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         x, y, width, height = self._absolute_zone(cfg.MESSAGES_SCROLL_BUTTON_ZONE)
         if ScreenAnalyzer.has_color_in_region(
             x, y, width, height,
@@ -1142,6 +1407,7 @@ class ViberWindow:
             («Сохранить как» / «Загрузить»), первое значение это путь
             к скачанному фото/файлу, а не текст сообщения.
         """
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         offset = cfg.MY_MESS_COPY_OFFSET if seg.is_mine else cfg.ANOTH_MESS_COPY_OFFSET
         x = seg.scan_x + offset[0]
         # держим точку клика внутри отрезка (ближе к центру)
@@ -1375,6 +1641,7 @@ class ViberWindow:
             return
 
         self.activate()
+        self.ensure_no_call()  # звонок мог прийти в любой момент — клик не должен уйти в пустоту
 
         # Клик по полю ввода, чтобы перевести фокус в него
         x, y = self._abs_pnt(cfg.MESSAGE_INPUT_POINT)
@@ -1414,6 +1681,7 @@ class ViberWindow:
             is_photo = file_path.suffix.lower() in _PHOTO_EXTS
 
         self.activate()
+        self.ensure_no_call()  # звонок мог прийти в любой момент — клик не должен уйти в пустоту
 
         # 1) кнопка прикрепления файла
         x, y = self._abs_pnt(cfg.BUTTON_ATTACH_FILE)
@@ -1461,6 +1729,7 @@ class ViberWindow:
         Returns:
             True, если позиция внутри зоны списка чатов и клик выполнен.
         """
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         x0, y0, w, h = cfg.CHAT_LIST_ZONE
         # границы проверяем по верху СТРОКИ, а не заголовка: у нижних строк
         # заголовок (сдвиг CHAT_HEADER_COORD[1]) может вылезать за зону
@@ -1483,6 +1752,7 @@ class ViberWindow:
     @retry_forever
     def _scroll(self, point: Point, direction: int, amount: int) -> None:
         """Прокрутить колёсиком над точкой окна и дать списку перерисоваться."""
+        self.ensure_no_call()  # звонок мог прийти в любой момент
         x, y = self._abs_pnt(point)
         ScreenAnalyzer.scroll_at(x, y, direction, amount)
         time.sleep(cfg.SCROLL_SETTLE_DELAY)
@@ -1553,3 +1823,18 @@ if __name__ == "__main__":
         viber.activate()
         viber.find_and_open_chat("Роберт Петрович Гердт")
         viber.send_message("test")
+
+    if TEST == 5:   #тест обнаружения входящего звонка (позвонить и смотреть на вывод)
+        viber = ViberWindow()
+        # проверяем экран напрямую: activate() сам отклоняет звонок, а здесь
+        # нужно как раз увидеть, что диалог звонка распознан
+        print("Жду звонок... (Ctrl+C — выход). Окно Viber — на переднем плане.")
+        while True:
+            call = viber.has_incoming_call()
+            ended = viber.has_call_ended_screen()
+            rect = viber._window_rect()
+            print(f"Звонок: {call} | экран «Вызов завершён»: {ended} | "
+                  f"размер окна: {rect[2]}x{rect[3]}")
+            if not call and not ended:
+                viber.restore_window_size()  # звонок мог изменить размер окна
+            time.sleep(1)

@@ -5,7 +5,8 @@
 - поиск пикселей нужного цвета;
 - анализ рядов пикселей по уже полученному скрину (отрезки и группы
   одного цвета, границы участков в строке);
-- клики, скролл колёсиком, ввод текста, нажатие клавиш;
+- клики, скролл колёсиком, ввод текста, нажатие клавиш (перед ними
+  выполняется проверка входящего звонка, см. set_call_guard);
 - поиск и активация окна по заголовку.
 
 main() — фоновый цикл: каждые 5 секунд снимает весь экран, распознавает текст
@@ -21,7 +22,7 @@ import mss
 import pyautogui
 import pyperclip
 import pytesseract
-from PIL import Image
+from PIL import Image, ImageChops
 
 from retry import retry_forever
 
@@ -37,6 +38,36 @@ LANG = "rus+eng"
 
 SCROLL_UP = 1
 SCROLL_DOWN = -1
+
+
+# ---------------------------------------------------------------------------
+# Проверка входящего звонка перед действиями мышью/клавиатурой
+# ---------------------------------------------------------------------------
+
+# Регистрирует ViberWindow (см. ViberWindow.ensure_no_call): перед каждым
+# кликом/вводом/скроллом вызывается эта функция, и пока звонок не обработан,
+# действие не выполняется — иначе клик мог бы попасть на кнопку «Принять
+# вызов». None — проверки нет (ViberWindow ещё не создан).
+# Рекурсия исключена: сама проверка работает без кликов мышью/клавиатурой,
+# а её собственные клики выполняются при выставленном флаге обработки.
+_call_guard: Callable[[], None] | None = None
+
+
+def set_call_guard(guard: Callable[[], None] | None) -> None:
+    """Зарегистрировать проверку звонка, выполняемую перед действиями с экраном.
+
+    Args:
+        guard: функция без аргументов (обычно ViberWindow.ensure_no_call)
+            либо None, чтобы проверку снять.
+    """
+    global _call_guard
+    _call_guard = guard
+
+
+def _guard_call_before_action() -> None:
+    """Выполнить зарегистрированную проверку звонка (если она есть)."""
+    if _call_guard is not None:
+        _call_guard()
 
 
 def _ensure_tesseract() -> None:
@@ -143,6 +174,33 @@ class ScreenAnalyzer:
         return all(abs(pixel[i] - target_color[i]) <= tolerance for i in range(3))
 
     @staticmethod
+    def color_mask(image: Image.Image,
+                   target_color: Tuple[int, int, int],
+                   tolerance: int = 0) -> Image.Image:
+        """Бинарная маска совпадения цвета: 255 — пиксель подходит, 0 — нет.
+
+        Считается таблицами преобразования по каждому каналу (PIL делает их
+        на C), поэтому на порядки быстрее поэлементного сравнения в Python.
+        Нужно для частых проверок экрана (например, обнаружения входящего
+        звонка перед каждым действием с окном).
+
+        Args:
+            image: картинка (обычно RGB-снимок области экрана).
+            target_color: искомый цвет RGB.
+            tolerance: допуск по каждому каналу (0..255).
+
+        Returns:
+            Картинка режима L того же размера: 255 — пиксель совпал.
+        """
+        mask = None
+        for channel, target in zip(image.split(), target_color):
+            lut = [255 if abs(value - target) <= tolerance else 0
+                   for value in range(256)]
+            part = channel.point(lut)
+            mask = part if mask is None else ImageChops.multiply(mask, part)
+        return mask
+
+    @staticmethod
     @retry_forever
     def count_color_pixels_in_region(
         x: int,
@@ -156,11 +214,39 @@ class ScreenAnalyzer:
         image = ScreenAnalyzer.capture_region(x, y, width, height)
         if DEBUG_SAVE_REGION:
             image.save(f"region_{int(time.time() * 1000)}.png")  # для отладки
-        return sum(
-            1
-            for pixel in image.getdata()
-            if ScreenAnalyzer.color_matches(pixel, target_color, tolerance)
-        )
+        return ScreenAnalyzer.color_mask(image, target_color, tolerance).histogram()[255]
+
+    @staticmethod
+    @retry_forever
+    def find_color_bbox_in_region(
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        target_color: Tuple[int, int, int],
+        tolerance: int = 0,
+        min_pixels: int = 1,
+    ) -> Tuple[int, int, int, int] | None:
+        """Границы (x, y, ширина, высота) пикселей нужного цвета в области экрана.
+
+        Координаты — внутри области (отсчёт от её левого верхнего угла), т.е.
+        к ним нужно прибавить x, y области, чтобы получить координаты экрана.
+
+        Returns:
+            Прямоугольник вокруг всех совпавших пикселей либо None, если их
+            меньше min_pixels (в области ничего подходящего нет).
+        """
+        image = ScreenAnalyzer.capture_region(x, y, width, height)
+        if DEBUG_SAVE_REGION:
+            image.save(f"bbox_{int(time.time() * 1000)}.png")  # для отладки
+        mask = ScreenAnalyzer.color_mask(image, target_color, tolerance)
+        if mask.histogram()[255] < min_pixels:
+            return None
+        bbox = mask.getbbox()  # (left, top, right, bottom) — right/bottom не включая
+        if bbox is None:  # совпавших пикселей нет (min_pixels <= 0)
+            return None
+        left, top, right, bottom = bbox
+        return left, top, right - left, bottom - top
 
     @staticmethod
     @retry_forever
@@ -377,6 +463,7 @@ class ScreenAnalyzer:
     @retry_forever
     def click_in_place(x: int, y: int, button: str = "left", clicks: int = 1, interval: float = 0.0) -> None:
         """Кликнуть левой/правой кнопкой мыши в указанное место."""
+        _guard_call_before_action()  # звонок: клик не должен попасть на «Принять»
         ScreenAnalyzer.move_mouse_to(x,y,duration=0.2)
         pyautogui.click(x=x, y=y, button=button, clicks=clicks, interval=interval)
         return
@@ -395,6 +482,7 @@ class ScreenAnalyzer:
         """Имитировать ввод текста с клавиатуры (только ASCII-символы)."""
         if not text:
             return
+        _guard_call_before_action()  # звонок: ввод идёт не в то окно
         pyautogui.typewrite(text, interval=interval)
 
     @staticmethod
@@ -403,6 +491,7 @@ class ScreenAnalyzer:
         """Ввести текст через буфер обмена (Ctrl+V) — поддерживает кириллицу."""
         if not text:
             return
+        _guard_call_before_action()  # звонок: ввод идёт не в то окно
         pyperclip.copy(text)
         pyautogui.hotkey("ctrl", "v")
 
@@ -422,6 +511,7 @@ class ScreenAnalyzer:
     @retry_forever
     def press_key(key: str) -> None:
         """Нажать клавишу (например, 'enter') или комбинацию (например, 'ctrl+c')."""
+        _guard_call_before_action()  # звонок: нажатие ушло бы не туда
         if "+" in key:
             pyautogui.hotkey(*key.split("+"))
         else:
@@ -439,6 +529,7 @@ class ScreenAnalyzer:
             raise ValueError(
                 f"direction должен быть {SCROLL_UP} (вверх) или {SCROLL_DOWN} (вниз), получено: {direction}"
             )
+        _guard_call_before_action()  # звонок: прокрутка идёт не по тому окну
         ScreenAnalyzer._do_scroll(x, y, direction, amount)
 
     @staticmethod
