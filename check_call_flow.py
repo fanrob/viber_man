@@ -17,12 +17,13 @@ import glob
 import sys
 import types
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 # ---------------------------------------------------------------------------
 # Загрузка картинки и фейкового окна (общее состояние для заглушек)
 # ---------------------------------------------------------------------------
-STATE = {"img": None, "win": None, "clicks": [], "keys": [], "script": []}
+STATE = {"img": None, "win": None, "clicks": [], "keys": [], "script": [],
+         "full": False}
 
 
 class FakeWindow:
@@ -53,10 +54,18 @@ class _Shot:
 
 
 def _grab(region: dict) -> _Shot:
-    """Срез скриншота под запрошенную область экрана (вне снимка — белое)."""
+    """Срез скриншота под запрошенную область экрана (вне снимка — белое).
+
+    Для полноэкранных скриншотов (STATE["full"]) координаты экрана совпадают
+    с координатами картинки; для скриншотов окна действует соответствие
+    screen -> img: x0 = region.left - win.left + 7, y0 = region.top - win.top.
+    """
     img, win = STATE["img"], STATE["win"]
-    x0 = region["left"] - win.left + 7     # screen -> img
-    y0 = region["top"] - win.top
+    if STATE["full"]:
+        x0, y0 = region["left"], region["top"]
+    else:
+        x0 = region["left"] - win.left + 7     # screen -> img
+        y0 = region["top"] - win.top
     w, h = region["width"], region["height"]
     out = Image.new("RGB", (w, h), (255, 255, 255))
     sx0, sy0 = max(0, x0), max(0, y0)
@@ -106,6 +115,7 @@ pa.hotkey = lambda *keys: STATE["keys"].append("+".join(keys))
 pa.typewrite = lambda text, interval=0.0: STATE["keys"].append(f"type:{text}")
 pa.scroll = lambda amount: STATE["keys"].append(f"scroll:{amount}")
 pa.getWindowsWithTitle = lambda title: [STATE["win"]] if STATE["win"] else []
+pa.size = lambda: (1920, 1080)   # размер экрана для зоны поиска звонка
 sys.modules["pyautogui"] = pa
 
 pc = types.ModuleType("pyperclip")
@@ -152,10 +162,17 @@ def set_screen(name: str, width: int, height: int):
     STATE["win"].resized = None
 
 
-def load(name: str, width: int, height: int, left: int = 100, top: int = 50):
-    """Начальное состояние: скриншот + окно, сброс записей и сценария."""
+def load(name: str, width: int, height: int, left: int = 100, top: int = 50,
+         full: bool = False):
+    """Начальное состояние: скриншот + окно, сброс записей и сценария.
+
+    full=True — скриншот всего экрана: координаты экрана совпадают с
+    координатами картинки, а left/top/width/height — положение и размер
+    окна Viber на этом снимке.
+    """
     STATE["img"] = Image.open(name).convert("RGB")
     STATE["win"] = FakeWindow(left, top, width, height)
+    STATE["full"] = full
     STATE["clicks"].clear()
     STATE["keys"].clear()
     STATE["script"].clear()
@@ -220,6 +237,8 @@ print("3. прочие скриншоты (ложные срабатывания
 call_imgs = {"вайбер вхоядщий звонок.png", "вайбер после входящего звонка.png"}
 expected_states = {
     "вайбер, звонок.png": (False, True),  # экран «Вызов завершён» после звонка
+    # карточка звонка — отдельный попап по центру экрана (полноэкранный снимок)
+    "вайбер звонок на весь экран.png": (True, False),
 }
 for path in sorted(glob.glob("*.png")):
     name = path.replace("\\", "/").split("/")[-1]
@@ -252,6 +271,36 @@ im = Image.open(name)
 load(name, im.width - 26, im.height - 27)
 ScreenAnalyzer.click_in_place(300, 300)
 check("ровно один клик", STATE["clicks"], [(300, 300, "left")])
+
+# ---------------------------------------------------------------------------
+# 6. Карточка звонка — отдельный попап ПО ЦЕНТРУ ЭКРАНА (полноэкранный
+#    скриншот 1920x1080): окно Viber её не видит, искать надо по центру экрана
+# ---------------------------------------------------------------------------
+print("6. карточка звонка по центру экрана (полноэкранный скриншот)")
+# реальное окно Viber на снимке: x 31..813, y 295..900 -> 782x605
+load("вайбер звонок на весь экран.png", 782, 605, left=31, top=295, full=True)
+check("has_incoming_call (карточка в центре экрана)", viber.has_incoming_call(), True)
+check("has_call_ended_screen", viber.has_call_ended_screen(), False)
+check("окно Viber карточку не видит (зона окна пуста)",
+      viber._decline_button_in_zone(*viber._absolute_zone(viber._call_zone())),
+      None)
+
+popup_pt = (930, 667)   # центр красной кнопки «Отклонить» на скриншоте
+
+
+def close_popup():
+    """Имитация: клик закрыл карточку звонка (область попапа исчезла)."""
+    ImageDraw.Draw(STATE["img"]).rectangle((830, 350, 1090, 730),
+                                           fill=(255, 255, 255))
+
+
+script_click(popup_pt, close_popup)
+ScreenAnalyzer.click_in_place(500, 500)   # обычный клик во время звонка
+check("сначала «Отклонить» по центру экрана, потом исходный клик",
+      STATE["clicks"], [popup_pt + ("left",), (500, 500, "left")])
+check("рекурсии не было (ровно два клика)", len(STATE["clicks"]), 2)
+check("resizeTo(787, 612) — вернули стандартный размер окна",
+      STATE["win"].resized, (787, 612))
 
 print()
 if FAILURES:

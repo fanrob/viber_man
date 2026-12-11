@@ -243,12 +243,15 @@ class ViberWindow:
     # ------------------------------------------------------------------
 
     def _call_zone(self) -> Tuple[int, int, int, int]:
-        """Зона поиска диалога звонка в координатах окна.
+        """Зона поиска диалога звонка в координатах окна (СТАРЫЙ вариант).
 
-        Диалог лежит поверх списка чатов и ленты сообщений и может
+        Старый диалог лежит поверх списка чатов и ленты сообщений и может
         сдвигаться при изменении ширины окна, поэтому зона тянется от
         CALL_ZONE_X почти до правого края окна (правая и нижняя границы
         считаются по текущему размеру окна и не выходят за него).
+
+        Сейчас звонок приходит отдельной карточкой по центру экрана (см.
+        _screen_call_zone) — эта зона осталась запасным вариантом.
         """
         _, _, win_w, win_h = self._window_rect()
         right = win_w - cfg.CORRECTION_X    # правый край содержимого окна
@@ -259,21 +262,53 @@ class ViberWindow:
                 max(1, right - x0),
                 max(1, min(cfg.CALL_ZONE_BOTTOM, bottom) - y0))
 
+    def _screen_call_zone(self) -> Tuple[int, int, int, int]:
+        """Зона поиска карточки звонка по центру ЭКРАНА (координаты экрана).
+
+        Viber показывает входящий звонок отдельной карточкой-попапом строго
+        по центру экрана (проверено на скриншоте «вайбер звонок на весь
+        экран.png»: карточка 250x370 px с центром в центре экрана), окно
+        же Viber может стоять в любой точке — поэтому искать карточку
+        нужно по центру экрана, а не в окне. Зона квадратная
+        (CALL_SCREEN_ZONE_WIDTH x CALL_SCREEN_ZONE_HEIGHT) и не выходит
+        за границы экрана.
+        """
+        screen_w, screen_h = pyautogui.size()
+        width = min(cfg.CALL_SCREEN_ZONE_WIDTH, screen_w)
+        height = min(cfg.CALL_SCREEN_ZONE_HEIGHT, screen_h)
+        return ((screen_w - width) // 2, (screen_h - height) // 2,
+                width, height)
+
     @retry_forever
     def _decline_button(self) -> Point | None:
         """Экранные координаты центра красной кнопки «Отклонить», если она есть.
 
-        Диалог звонка распознаётся по двум признакам в одной зоне:
-            * крупная заливка тёмно-серым (фон диалога) — не даёт сработать
-              на красные картинки/логотипы в чате;
-            * красная кнопка нужного размера (кружок ~44x44 px) — именно по
-              ней кликаем, «принять» нажать нельзя.
+        Проверяются две зоны (диалог звонка распознаётся в каждой по двум
+        признакам: крупная заливка тёмно-серым — фон карточки, и красная
+        кнопка нужного размера ~44x44 px — именно по ней кликаем,
+        «принять» нажать нельзя):
+            1) квадрат по центру экрана — основной вариант (отдельная
+               карточка-попап по центру экрана);
+            2) зона поверх окна Viber — запасной вариант (старый диалог).
 
         Returns:
             (x, y) центра кнопки в координатах экрана либо None, если звонка
             нет.
         """
-        x, y, w, h = self._absolute_zone(self._call_zone())
+        for zone in (self._screen_call_zone(),
+                     self._absolute_zone(self._call_zone())):
+            point = self._decline_button_in_zone(*zone)
+            if point is not None:
+                return point
+        return None
+
+    def _decline_button_in_zone(self, x: int, y: int, w: int, h: int) -> Point | None:
+        """Кнопка «Отклонить» внутри зоны экрана (x, y, w, h) — либо None.
+
+        Оба признака обязательны: тёмный фон (иначе сработали бы красные
+        картинки/логотипы) и красная кнопка нужного размера (иначе —
+        любое красное пятно).
+        """
         if ScreenAnalyzer.count_color_pixels_in_region(
             x, y, w, h, cfg.CALL_BG_COLOR, cfg.CALL_BG_COLOR_TOLERANCE
         ) < cfg.CALL_BG_MIN_PIXELS:
@@ -335,12 +370,53 @@ class ViberWindow:
                 cfg.CALL_ENDED_CLOSE_Y)
 
     @retry_forever
+    def _call_ended_area_zone(self) -> Tuple[int, int, int, int]:
+        """Вся область ленты сообщений в координатах окна (для признака 1).
+
+        Второй вариант зоны чёрной панели: если чёрная панель закрывает не
+        только правый верх, а почти всю ленту («область чата в основном
+        чёрная»), ловим и его. Границы считаются по текущему размеру окна
+        и не выходят за него.
+        """
+        _, _, win_w, win_h = self._window_rect()
+        right = win_w - cfg.CORRECTION_X    # правый край содержимого окна
+        bottom = win_h - cfg.CORRECTION_Y   # низ содержимого окна
+        x0 = min(cfg.CALL_ENDED_AREA_LEFT, right - 1)
+        y0 = min(cfg.CALL_ENDED_AREA_TOP, bottom - 1)
+        return (x0, y0, right - x0, bottom - y0)
+
+    @retry_forever
+    def _call_ended_black(self) -> bool:
+        """Признак 1 экрана «Вызов завершён»: лента сообщений почти вся чёрная.
+
+        Два варианта зоны (достаточно одного):
+            * узкая панель у правого края окна (как на скриншотах
+              «Вызов завершён»);
+            * вся область ленты сообщений (если чёрная панель закрывает
+              почти весь чат).
+        В обычном чате обе области светлые, поэтому на чат не срабатываем.
+        """
+        for zone, ratio in (
+            (self._call_ended_zone(), cfg.CALL_ENDED_MIN_BLACK_RATIO),
+            (self._call_ended_area_zone(), cfg.CALL_ENDED_AREA_MIN_BLACK_RATIO),
+        ):
+            x, y, w, h = self._absolute_zone(zone)
+            black = ScreenAnalyzer.count_color_pixels_in_region(
+                x, y, w, h,
+                cfg.CALL_ENDED_BLACK_COLOR, cfg.CALL_ENDED_BLACK_TOLERANCE,
+            )
+            if black >= w * h * ratio:
+                return True
+        return False
+
+    @retry_forever
     def has_call_ended_screen(self) -> bool:
-        """Висит ли экран «Вызов завершён» (чёрная панель + крестик справа сверху).
+        """Висит ли экран «Вызов завершён» (чёрная лента + крестик справа сверху).
 
         Оба признака обязательны (см. cfg.CALL_ENDED_*):
-            1) большой прямоугольник у правого края окна почти весь чёрный —
-               в обычном чате эта область светлая, поэтому на чат не
+            1) лента сообщений почти вся чёрная (узкая панель у правого
+               края либо вся область ленты — см. _call_ended_black) — в
+               обычном чате эти области светлые, поэтому на чат не
                срабатываем;
             2) в боксе вокруг крестика много тёмного фона и видны светлые
                пиксели самого крестика — кликнуть есть куда (иначе клик по
@@ -349,13 +425,8 @@ class ViberWindow:
         Returns:
             True — экран «Вызов завершён» висит на окне.
         """
-        # 1) чёрная панель у правого края окна
-        x, y, w, h = self._absolute_zone(self._call_ended_zone())
-        black = ScreenAnalyzer.count_color_pixels_in_region(
-            x, y, w, h,
-            cfg.CALL_ENDED_BLACK_COLOR, cfg.CALL_ENDED_BLACK_TOLERANCE,
-        )
-        if black < w * h * cfg.CALL_ENDED_MIN_BLACK_RATIO:
+        # 1) лента почти вся чёрная (одна из двух зон)
+        if not self._call_ended_black():
             return False
         # 2) крестик в кружке: тёмный фон вокруг и светлые пиксели крестика
         x, y, w, h = self._absolute_zone(self._call_ended_circle_zone())
@@ -452,6 +523,7 @@ class ViberWindow:
                 *self._abs_pnt(self._call_ended_close_point())
             )
             time.sleep(cfg.CALL_CLICK_DELAY)
+            ScreenAnalyzer.press_key('pageup')  #прокрутить область сообщений немного вверх кнопкной page up
             handled = True
 
         # 3) возвращаем размер окна
