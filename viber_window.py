@@ -39,7 +39,7 @@ import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, NamedTuple, Tuple
+from typing import List, NamedTuple, Sequence, Tuple
 
 import pyautogui
 import pytesseract
@@ -523,7 +523,7 @@ class ViberWindow:
                 *self._abs_pnt(self._call_ended_close_point())
             )
             time.sleep(cfg.CALL_CLICK_DELAY)
-            ScreenAnalyzer.press_key('pageup')  #прокрутить область сообщений немного вверх кнопкной page up
+            ScreenAnalyzer.press_key(cfg.PAGE_UP_KEY)  #прокрутить область сообщений немного вверх кнопкной page up
             handled = True
 
         # 3) возвращаем размер окна
@@ -972,7 +972,9 @@ class ViberWindow:
 
         num = 0     # количество прочитанных сообщений
         for page in range(cfg.MESSAGES_MAX_PAGES):
+            logger.debug('Страница -----------------------------------')
             segments, signature = self._scan_message_segments()
+            logger.debug('сегментов: %d',len(segments))
             
             if signature == prev_signature:
                 break
@@ -1065,7 +1067,7 @@ class ViberWindow:
         segments: List[_MessageSegment] = []
         signature = []
 
-        # Закрепленное сообщение может перекрывать верх ленты белой полосой.
+        # Закрепленное сообщение! Может перекрывать верх ленты белой полосой.
         pinned_scan = ScreenAnalyzer.capture_region(
             ax + cfg.MESSAGES_PINNED_SCAN_X, ay, 1, ah
         )
@@ -1081,9 +1083,6 @@ class ViberWindow:
             ay += chat_top
             ah -= chat_top
 
-        # Частный случай: в групповом чате слева от чужих пузырей стоят
-        # аватарки, поэтому в полосе 0..ANOTH_MESS_SCAN_X почти нет белых
-        # пикселей — тогда сканируем чужие сообщения по ANOTH_MESSGR_SCAN_X.
         anoth_scan_x = self._anoth_scan_x(ax, ay, ah)
 
         for offset, is_mine in ((anoth_scan_x, False), (cfg.MY_MESS_SCAN_X, True)):
@@ -1091,36 +1090,11 @@ class ViberWindow:
             colors = ScreenAnalyzer.get_pixels_colors_in_region(x, ay, 1, ah)
             signature.append(tuple(colors))
 
-            # 1. отрезки непрерывных пикселей, отличных от фона чата
+            # Oтрезки непрерывных пикселей, отличных от фона чата
             #    (сам анализ ряда пикселей — в ocr_screen.find_foreign_color_runs)
             runs = ScreenAnalyzer.find_foreign_color_runs(
                 colors, (cfg.BACKGROUND_CHAT, cfg.CHAT_LINE_NEW), cfg.MESSAGES_SCAN_TOLERANCE
             )
-
-            # 2. отбор: высота как у пузыря, внутри преимущественно «свой» цвет
-            ''' TODO: пока выключаю фильтрацию сегментов по цвету владельца сообщения, так как картинки выпадают из списков.
-            Перед раскомментированием задать (is_mine уже известен в этом цикле):
-            tolerance = cfg.MESSAGES_SCAN_TOLERANCE
-            own_color = cfg.BACKGROUND_MY_MESS if is_mine else cfg.BACKGROUND_ANOTH_MESS
-            foreign_color = cfg.BACKGROUND_ANOTH_MESS if is_mine else cfg.BACKGROUND_MY_MESS
-            result: List[Tuple[int, int]] = []
-            for top, bottom in runs:
-                height = bottom - top
-                if not cfg.MESSAGES_MIN_SEGMENT_HEIGHT <= height <= cfg.MESSAGES_MAX_SEGMENT_HEIGHT:
-                    continue
-                segment_colors = colors[top:bottom]
-                own = sum(
-                    1 for p in segment_colors
-                    if ScreenAnalyzer.color_matches(p, own_color, tolerance)
-                )
-                foreign = sum(
-                    1 for p in segment_colors
-                    if ScreenAnalyzer.color_matches(p, foreign_color, tolerance)
-                )
-                if own < 10 or foreign > own:
-                    continue
-                result.append((top, bottom))
-            runs = result'''
 
             for top, bottom in runs:
                 segments.append(
@@ -1133,7 +1107,7 @@ class ViberWindow:
     @staticmethod
     @retry_forever
     def _anoth_scan_x(ax: int, ay: int, ah: int) -> int:
-        """Линия сканирования чужих сообщений для текущей страницы.
+        """Вычисление линия сканирования чужих сообщений для текущей страницы. При групповом чате она в другом месте
 
         Считает белые пиксели в левой полосе (0..ANOTH_MESS_SCAN_X от края
         MESSAGES_LIST_ZONE на всю высоту ленты). Если их меньше порога
@@ -1832,7 +1806,7 @@ class ViberWindow:
 
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
-    
+    logger.setLevel(logging.DEBUG)
     TEST = 3
 
     if TEST == 0:   #тест координат скрина экрана
@@ -1886,7 +1860,7 @@ if __name__ == "__main__":
     if TEST == 3:   #тест чтения сообщений открытого чата
         viber = ViberWindow()
         viber.activate()
-        messages = viber.get_messages(since=None)
+        messages = viber.get_messages(since=None, num_mess=10)
         for msg in messages:
             print(f"{msg.time} {'(мое)' if msg.is_mine else '(чужое)'}: {msg.text}")
 
@@ -1910,3 +1884,6 @@ if __name__ == "__main__":
             if not call and not ended:
                 viber.restore_window_size()  # звонок мог изменить размер окна
             time.sleep(1)
+
+
+
