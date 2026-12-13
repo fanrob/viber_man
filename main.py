@@ -8,6 +8,7 @@ from pathlib import Path
 import server_client
 import viber_config as cfg
 import viber_window
+from ocr_screen import dbg_read
 
 
 viber = viber_window.ViberWindow()
@@ -335,10 +336,15 @@ if __name__ == "__main__":
                         # читаем снизу вверх все новые сообщения (их может быть
                         # 2 и больше подряд), пока не упрёмся в моё сообщение
                         # или уже прочитанное ранее (текст из seen_messages)
+                        known_texts = load_known_texts(conn, chat_name)
+                        dbg_read("чтение чата %r: известных текстов %d",
+                                 chat_name, len(known_texts))
                         messages = viber.get_messages(
                             since=None,
-                            known_texts=load_known_texts(conn, chat_name),
+                            known_texts=known_texts,
                         )
+                        dbg_read("чат %r: прочитано сообщений %d",
+                                 chat_name, len(messages))
                         for message in messages:
                             if message.is_mine:
                                 # моё сообщение — граница новых: запоминаем,

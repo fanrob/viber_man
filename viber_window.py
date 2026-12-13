@@ -45,7 +45,7 @@ import pyautogui
 import pytesseract
 
 import viber_config as cfg
-from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract, set_call_guard
+from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract, dbg_read, set_call_guard
 from retry import retry_forever, save_error_screenshot
 from viber_config import CHAT_LIST_HOLIDAY_FIELD, CORRECTION_X, CORRECTION_Y, MESSAGES_SCROLL_BUTTON_ZONE, NEW_MESSAGES_ZONE, Point
 
@@ -226,6 +226,7 @@ class ViberWindow:
         по кнопке закрытия BUTTON_CLOSE_NOT_IN_CONTACTS и ждём стандартную
         паузу NOT_IN_CONTACTS_CLOSE_DELAY, чтобы уведомление исчезло.
         """
+        dbg_read("close_not_in_contacts(): вход")
         self.ensure_no_call()  # звонок мог прийти в любой момент
         color_matches = ScreenAnalyzer.has_color_in_region(
             *self._absolute_zone(cfg.NOT_IN_CONTACTS_ZONE),
@@ -637,8 +638,9 @@ class ViberWindow:
     @retry_forever
     def has_new_messages(self) -> bool:
         """Проверить, есть ли новые сообщения (пиксели цвета бейджа в зоне)."""
+        dbg_read("has_new_messages(): вход")
         x, y, width, height = self._absolute_zone(cfg.FULL_NEW_MESSAGES_ZONE)
-        return ScreenAnalyzer.has_color_in_region(
+        result = ScreenAnalyzer.has_color_in_region(
             x,
             y,
             width,
@@ -647,16 +649,20 @@ class ViberWindow:
             cfg.NEW_MESSAGE_COLOR_TOLERANCE,
             cfg.NEW_MESSAGE_MIN_PIXELS,
         )
+        dbg_read("has_new_messages() -> зона экрана (%d, %d, %d, %d): %s",
+                 x, y, width, height, result)
+        return result
 
     @retry_forever
     def check_has_new_messages(self, position: Point) -> bool:
         """Проверить, есть ли новые сообщения в указанной зоне. 
             На вход подаётся координата левого верхнего угла строки чата (относительно окна Viber)."""
+        dbg_read("check_has_new_messages(позиция окна %s): вход", position)
         x, y, width, height = self._absolute_zone((position[0]+NEW_MESSAGES_ZONE[0], 
                                                    position[1]+NEW_MESSAGES_ZONE[1], 
                                                    NEW_MESSAGES_ZONE[2], 
                                                    NEW_MESSAGES_ZONE[3]))
-        return ScreenAnalyzer.has_color_in_region(
+        result = ScreenAnalyzer.has_color_in_region(
             x,
             y,
             width,
@@ -665,6 +671,9 @@ class ViberWindow:
             cfg.NEW_MESSAGE_COLOR_TOLERANCE,
             cfg.NEW_MESSAGE_MIN_PIXELS,
         )
+        dbg_read("check_has_new_messages(%s) -> зона экрана (%d, %d, %d, %d): %s",
+                 position, x, y, width, height, result)
+        return result
 
     # ------------------------------------------------------------------
     # 2. Список чатов
@@ -684,6 +693,7 @@ class ViberWindow:
         color2 — фон открытого чата) к аватару.
 
         """
+        dbg_read("get_chat_list(): вход")
         self.ensure_no_call()  # звонок мог прийти в любой момент
         self.close_holiday()  #закрыть поле с днюхами, если оно есть
 
@@ -749,6 +759,8 @@ class ViberWindow:
 
             
             cury += cfg.CHAT_RECORD_HEIGHT  # переходим к следующей строке чата
+        dbg_read("get_chat_list() -> %d чатов: %s",
+                 len(chat_list), [entry.name for entry in chat_list])
         return chat_list
 
     def find_chat(self, name: str,
@@ -840,6 +852,7 @@ class ViberWindow:
         Returns:
             Имя открытого чата или "", если получить не удалось.
         """
+        dbg_read("get_opened_chat_name(): вход (правый клик по заголовку чата)")
         self.ensure_no_call()  # звонок мог прийти в любой момент
         #ScreenAnalyzer.move_mouse_to(*self._abs_pnt(cfg.OPENED_CHAT_NAME_POINT), duration=0.2)
         ScreenAnalyzer.click_in_place(*self._abs_pnt((cfg.OPENED_CHAT_NAME_POINT[0]-1,
@@ -851,6 +864,7 @@ class ViberWindow:
         #получаем текст из буфера обмена
         text = ScreenAnalyzer.get_clipboard_text()
         
+        dbg_read("get_opened_chat_name() -> %r", text)
         return text
 
     # ------------------------------------------------------------------
@@ -896,6 +910,7 @@ class ViberWindow:
     def scroll_messages_to_bottom(self) -> None:
         """Поставить ленту в самый конец нажатием кнопки «вниз до конца»."""
 
+        dbg_read("scroll_messages_to_bottom(): вход")
         self.ensure_no_call()  # звонок мог прийти в любой момент
         x, y, width, height = self._absolute_zone(cfg.MESSAGES_SCROLL_BUTTON_ZONE)
         if ScreenAnalyzer.has_color_in_region(
@@ -958,9 +973,12 @@ class ViberWindow:
             что он реально сохранился, и помечаю сообщение is_file
             записываю известные данные в буффер
             программно нажимаю pageup
-        ''' 
+        '''
 
 
+        dbg_read("get_messages(since=%s, num_mess=%s, known_texts=%s): вход",
+                 since, num_mess,
+                 len(known_texts) if known_texts is not None else None)
         # 1. активируем окно, держим фокус в ленте, прокручиваем в самый низ
         self.activate()
         self.close_not_in_contacts()  # закрыть уведомление «нет в контактах», если висит
@@ -975,26 +993,35 @@ class ViberWindow:
             logger.debug('Страница -----------------------------------')
             segments, signature = self._scan_message_segments()
             logger.debug('сегментов: %d',len(segments))
+            dbg_read("get_messages: страница %d, сегментов %d", page, len(segments))
             
             if signature == prev_signature:
+                dbg_read("get_messages: сигнатура страницы не изменилась — дальше прокрутить некуда")
                 break
             prev_signature = signature
 
             if not segments:
+                dbg_read("get_messages: на странице нет отрезков — стоп")
                 break
 
             # дошли ли до границы чтения на этой странице (см. docstring)
             reached_boundary = False
             for seg in segments:  # снизу вверх: сначала новые сообщения
-                
+                dbg_read("сегмент y=%d..%d, scan_x=%d, mine=%s",
+                         seg.top, seg.bottom, seg.scan_x, seg.is_mine)
+
                 msg_time = self._read_message_time(seg)
                 # Время не распознано -> считаем, что сообщение ещё в нужном
                 # интервале (см. план). Распознано и не новее since -> хватит.
                 if since is not None and msg_time is not None and msg_time <= since:
+                    dbg_read("граница чтения: время %s <= since %s (сегмент y=%d..%d)",
+                             msg_time, since, seg.top, seg.bottom)
                     reached_boundary = True
                     break
 
                 text, is_file = self._copy_message_text(seg)
+                dbg_read("сегмент y=%d..%d -> время=%s, is_file=%s, текст=%r",
+                         seg.top, seg.bottom, msg_time, is_file, text[:120])
 
                 if is_file:
                     # фото/файл: путь из окна сохранения нужно подтвердить на
@@ -1013,6 +1040,8 @@ class ViberWindow:
                 # Граница «уже прочитано»: текст совпал с ранее прочитанным
                 # сообщением этого чата — старше читать не нужно
                 if text and known_texts is not None and text in known_texts:
+                    dbg_read("граница чтения: текст уже известен (сегмент y=%d..%d): %r",
+                             seg.top, seg.bottom, text[:80])
                     reached_boundary = True
                     break
 
@@ -1028,11 +1057,14 @@ class ViberWindow:
                 # Граница «моё сообщение»: включаем его в результат и
                 # останавливаемся — всё старше уже обработано
                 if seg.is_mine:
+                    dbg_read("граница чтения: моё сообщение (сегмент y=%d..%d)",
+                             seg.top, seg.bottom)
                     reached_boundary = True
                     break
 
                 # Страховочный лимит количества (num_mess=None — без лимита)
                 if num_mess is not None and num >= num_mess:
+                    dbg_read("граница чтения: набран максимум сообщений (%d)", num)
                     reached_boundary = True
                     break
 
@@ -1044,6 +1076,7 @@ class ViberWindow:
             time.sleep(cfg.MESSAGES_PAGE_DELAY)
 
         found.reverse()  # от старых к новым
+        dbg_read("get_messages() -> %d сообщений", len(found))
         return found
 
     # ------------------------------------------------------------------
@@ -1064,6 +1097,8 @@ class ViberWindow:
             PageUp (совпадает — дальше прокрутить некуда).
         """
         ax, ay, aw, ah = self._absolute_zone(cfg.MESSAGES_LIST_ZONE)
+        dbg_read("_scan_message_segments(): вход, зона экрана (x=%d, y=%d, w=%d, h=%d)",
+                 ax, ay, aw, ah)
         segments: List[_MessageSegment] = []
         signature = []
 
@@ -1102,6 +1137,8 @@ class ViberWindow:
                 )
 
         segments.sort(key=lambda seg: seg.top, reverse=True)  # снизу вверх
+        dbg_read("_scan_message_segments() -> %d отрезков: %s", len(segments),
+                 [(s.top, s.bottom, s.scan_x, s.is_mine) for s in segments])
         return segments, tuple(signature)
 
     @staticmethod
@@ -1122,6 +1159,7 @@ class ViberWindow:
         Returns:
             X линии сканирования чужих сообщений (в координатах окна ленты).
         """
+        dbg_read("_anoth_scan_x(ax=%d, ay=%d, ah=%d): вход", ax, ay, ah)
         white = ScreenAnalyzer.count_color_pixels_in_region(
             ax,
             ay,
@@ -1131,7 +1169,10 @@ class ViberWindow:
             cfg.ANOTH_MESS_WHITE_TOLERANCE,
         )
         is_group = white < cfg.ANOTH_MESS_WHITE_MIN_PIXELS
-        return cfg.ANOTH_MESSGR_SCAN_X if is_group else cfg.ANOTH_MESS_SCAN_X
+        result = cfg.ANOTH_MESSGR_SCAN_X if is_group else cfg.ANOTH_MESS_SCAN_X
+        dbg_read("_anoth_scan_x() -> %d (белых пикселей %d, групповой чат: %s)",
+                 result, white, is_group)
+        return result
 
     @retry_forever
     def _read_message_time(self, seg: _MessageSegment) -> datetime | None:
@@ -1159,6 +1200,8 @@ class ViberWindow:
             datetime (сегодняшняя дата — рядом с временем её нет) или None,
             если время распознать не удалось.
         """
+        dbg_read("_read_message_time(сегмент y=%d..%d, scan_x=%d, mine=%s): вход",
+                 seg.top, seg.bottom, seg.scan_x, seg.is_mine)
         # 1. правый край прямоугольника сообщения (скан вправо по цвету пузыря)
         own_color = cfg.BACKGROUND_MY_MESS if seg.is_mine else cfg.BACKGROUND_ANOTH_MESS
         left, top, win_w, win_h = self._window_rect()
@@ -1290,6 +1333,8 @@ class ViberWindow:
             Клик по центру пункта: (Xmin + width // 2, Ymax - height // 2).
             None, если меню не найдено.
         """
+        dbg_read("_find_button_copy(точка (%d, %d), mine=%s): вход — ищу контекстное меню",
+                 click_x, click_y, is_mine)
         left, top, win_w, win_h = self._absolute_zone(cfg.FULL_MESSAGES_LIST_ZONE)
         
         image = ScreenAnalyzer.capture_region(left, top, win_w, win_h)
@@ -1384,6 +1429,8 @@ class ViberWindow:
                 row_bottom = max(row_bottom, y0 + 1)
                 logger.debug("Меню (%d,%d)-(%d,%d), строк %d, пункт %d",
                                 x0, y0, x1, y1, len(rows), target)
+                dbg_read("_find_button_copy() -> меню (%d,%d)-(%d,%d), пункт %r",
+                         x0, y0, x1, y1, rows[target])
                 return x0, row_bottom, x1 - x0, item_h, rows[target]
         # ни пунктов копирования, ни похожего на меню текста —
         # похоже на текст сообщения, а не на меню
@@ -1453,12 +1500,15 @@ class ViberWindow:
             («Сохранить как» / «Загрузить»), первое значение это путь
             к скачанному фото/файлу, а не текст сообщения.
         """
+        dbg_read("_copy_message_text(сегмент y=%d..%d, scan_x=%d, mine=%s): вход",
+                 seg.top, seg.bottom, seg.scan_x, seg.is_mine)
         self.ensure_no_call()  # звонок мог прийти в любой момент
         offset = cfg.MY_MESS_COPY_OFFSET if seg.is_mine else cfg.ANOTH_MESS_COPY_OFFSET
         x = seg.scan_x + offset[0]
         # держим точку клика внутри отрезка (ближе к центру)
         y = (seg.top + seg.bottom) // 2 + offset[1]
         y = min(max(y, seg.top + 2), seg.bottom - 2)
+        dbg_read("_copy_message_text: точка правого клика (%d, %d)", x, y)
 
         ScreenAnalyzer.set_clipboard_text("")  # чтобы отличить неудачу от старого содержимого
         ScreenAnalyzer.move_mouse_to(x, y, duration=0.2)
@@ -1471,6 +1521,7 @@ class ViberWindow:
             ScreenAnalyzer.press_key("esc")  # закрыть меню
             logger.warning("Не удалось скопировать сообщение в точке (%d, %d): пункт меню не найден",
                            x, y)
+            dbg_read("_copy_message_text() -> пункт меню не найден, возврат \"\"")
             return "", False
 
         menu_xmin, menu_ymax, menu_width, item_height, item_text = found
@@ -1480,11 +1531,15 @@ class ViberWindow:
 
         # файловое сообщение: «Сохранить как» -> окно сохранения Windows
         if cfg.MESSAGE_SAVE_AS_TEXT.lower() in item_text.lower():
-            return self._save_file_via_dialog(), True
+            path = self._save_file_via_dialog()
+            dbg_read("_copy_message_text() -> «Сохранить как», путь %r", path)
+            return path, True
 
         # «Загрузить» -> файл появится в папке загрузок без окна сохранения
         if cfg.MESSAGE_DOWNLOAD_TEXT.lower() in item_text.lower():
-            return self._find_downloaded_file(clicked_at), True
+            path = self._find_downloaded_file(clicked_at)
+            dbg_read("_copy_message_text() -> «Загрузить», путь %r", path)
+            return path, True
 
         # «Копировать сообщение» и «Копировать ссылку»: пункт уже нажат,
         # результат (текст или ссылка) уже лежит в буфере обмена
@@ -1494,6 +1549,7 @@ class ViberWindow:
         text = ScreenAnalyzer.get_clipboard_text().strip()
         if not text:
             logger.warning("Не удалось скопировать %r в точке (%d, %d)", item_text, x, y)
+        dbg_read("_copy_message_text() -> пункт %r, текст %r", item_text, text[:120])
         return text, False
 
     @staticmethod
@@ -1775,6 +1831,7 @@ class ViberWindow:
         Returns:
             True, если позиция внутри зоны списка чатов и клик выполнен.
         """
+        dbg_read("click_chat_at(позиция окна %s): вход", position)
         self.ensure_no_call()  # звонок мог прийти в любой момент
         x0, y0, w, h = cfg.CHAT_LIST_ZONE
         # границы проверяем по верху СТРОКИ, а не заголовка: у нижних строк
@@ -1783,10 +1840,12 @@ class ViberWindow:
         if not (x0 <= position[0] < x0 + w and y0 <= row_top < y0 + h):
             logger.warning("Позиция %s (строка с верхом %d) вне зоны списка чатов — клика не было",
                            position, row_top)
+            dbg_read("click_chat_at() -> позиция вне зоны списка чатов, клика не было")
             return False
         # кликаем в центр заголовка строки
         x = position[0] + cfg.CHAT_HEADER_COORD[2] // 2
         y = position[1] + cfg.CHAT_HEADER_COORD[3] // 2
+        dbg_read("click_chat_at() -> клик по чату в точке окна (%d, %d)", x, y)
         ScreenAnalyzer.click_in_place(*self._abs_pnt((x, y)))
         time.sleep(cfg.CHAT_OPEN_DELAY)
         return True

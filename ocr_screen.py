@@ -13,6 +13,7 @@ main() — фоновый цикл: каждые 5 секунд снимает �
 (русский + английский) и записывает его в output.txt (перезаписывая файл целиком).
 """
 
+import logging
 import time
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ import pyperclip
 import pytesseract
 from PIL import Image, ImageChops
 
+import viber_config as cfg
 from retry import retry_forever
 
 DEBUG_SAVE_REGION = False  # сохранять снимки распознаваемых областей в region_*.png (отладка OCR)
@@ -38,6 +40,29 @@ LANG = "rus+eng"
 
 SCROLL_UP = 1
 SCROLL_DOWN = -1
+
+
+# ---------------------------------------------------------------------------
+# Расширенная отладка чтения сообщений (флаг cfg.DEBUG_READ_MESSAGES)
+# ---------------------------------------------------------------------------
+
+logger = logging.getLogger(__name__)
+
+
+def dbg_read(msg: str, *args) -> None:
+    """Строка отладки цепочки чтения входящих сообщений.
+
+    Пишется в лог ТОЛЬКО при включённом флаге cfg.DEBUG_READ_MESSAGES,
+    с префиксом READ-DEBUG — чтобы отладочные строки легко отфильтровать
+    (grep READ-DEBUG viber.log). При включённом флаге уровень логирования
+    модулей проекта поднимается до DEBUG в retry.py.
+
+    Args:
+        msg: формат сообщения (заполнители %s/%d — в args, как в logger).
+        *args: значения подстановки.
+    """
+    if cfg.DEBUG_READ_MESSAGES:
+        logger.debug("READ-DEBUG " + msg, *args)
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +116,7 @@ class ScreenAnalyzer:
     @retry_forever
     def capture_screen() -> Image.Image:
         """Снимок всего экрана (все мониторы складываются в одно изображение)."""
+        dbg_read("capture_screen(): чтение всего экрана")
         with mss.mss() as sct:
             monitor = sct.monitors[0]  # 0 = объединённая область всех мониторов
             shot = sct.grab(monitor)
@@ -100,6 +126,8 @@ class ScreenAnalyzer:
     @retry_forever
     def capture_region(x: int, y: int, width: int, height: int) -> Image.Image:
         """Снимок прямоугольной области экрана по координатам x, y, width, height."""
+        dbg_read("capture_region(x=%d, y=%d, w=%d, h=%d): чтение области экрана",
+                 x, y, width, height)
         with mss.mss() as sct:
             region = {
                 "left": max(0, x),
@@ -119,21 +147,30 @@ class ScreenAnalyzer:
         """Получить текст из области экрана по координатам."""
         #для отладки можно сохранить снимок области в файл:
         
+        dbg_read("get_text_in_region(x=%d, y=%d, w=%d, h=%d): OCR текста",
+                 x, y, width, height)
         _ensure_tesseract()
         image = ScreenAnalyzer.capture_region(x, y, width, height)
         text = pytesseract.image_to_string(image, lang=lang)
         if DEBUG_SAVE_REGION:
             image.save(f"gettext____{int(time.time() * 1000)}.png")
-        return text.strip()
+        text = text.strip()
+        dbg_read("get_text_in_region(x=%d, y=%d, w=%d, h=%d) -> %r",
+                 x, y, width, height, text)
+        return text
 
     @staticmethod
     @retry_forever
     def get_string_from_region(x: int, y: int, width: int, height: int, lang: str = LANG) -> str:
+        dbg_read("get_string_from_region(x=%d, y=%d, w=%d, h=%d): OCR одной строки",
+                 x, y, width, height)
         _ensure_tesseract()
         image = ScreenAnalyzer.capture_region(x, y, width, height)
         text = pytesseract.image_to_string(
             image, lang=lang, config="--psm 7"
         ).strip()
+        dbg_read("get_string_from_region(x=%d, y=%d, w=%d, h=%d) -> %r",
+                 x, y, width, height, text)
         return text
 
     @staticmethod
@@ -150,6 +187,8 @@ class ScreenAnalyzer:
         По умолчанию возвращается плоский список из width * height элементов.
         Если as_2d=True, возвращается двумерный массив по строкам.
         """
+        dbg_read("get_pixels_colors_in_region(x=%d, y=%d, w=%d, h=%d): чтение пикселей",
+                 x, y, width, height)
         image = ScreenAnalyzer.capture_region(x, y, width, height)
         if DEBUG_SAVE_REGION:
             image.save(f"getpixls____{int(time.time() * 1000)}.png")
@@ -211,10 +250,15 @@ class ScreenAnalyzer:
         tolerance: int = 0,
     ) -> int:
         """Сколько пикселей области совпадают с target_color (с допуском)."""
+        dbg_read("count_color_pixels_in_region(x=%d, y=%d, w=%d, h=%d, цвет=%s, допуск=%d)",
+                 x, y, width, height, target_color, tolerance)
         image = ScreenAnalyzer.capture_region(x, y, width, height)
         if DEBUG_SAVE_REGION:
             image.save(f"region_{int(time.time() * 1000)}.png")  # для отладки
-        return ScreenAnalyzer.color_mask(image, target_color, tolerance).histogram()[255]
+        count = ScreenAnalyzer.color_mask(image, target_color, tolerance).histogram()[255]
+        dbg_read("count_color_pixels_in_region(x=%d, y=%d, w=%d, h=%d) -> %d",
+                 x, y, width, height, count)
+        return count
 
     @staticmethod
     @retry_forever
@@ -236,6 +280,8 @@ class ScreenAnalyzer:
             Прямоугольник вокруг всех совпавших пикселей либо None, если их
             меньше min_pixels (в области ничего подходящего нет).
         """
+        dbg_read("find_color_bbox_in_region(x=%d, y=%d, w=%d, h=%d, цвет=%s, мин=%d)",
+                 x, y, width, height, target_color, min_pixels)
         image = ScreenAnalyzer.capture_region(x, y, width, height)
         if DEBUG_SAVE_REGION:
             image.save(f"bbox_{int(time.time() * 1000)}.png")  # для отладки
@@ -260,11 +306,15 @@ class ScreenAnalyzer:
         min_pixels: int = 1,
     ) -> bool:
         """Есть ли в области хотя бы min_pixels пикселей нужного цвета."""
+        dbg_read("has_color_in_region(x=%d, y=%d, w=%d, h=%d, цвет=%s, мин=%d)",
+                 x, y, width, height, target_color, min_pixels)
         count = ScreenAnalyzer.count_color_pixels_in_region(
             x, y, width, height, target_color, tolerance
         )
         #image = ScreenAnalyzer.capture_region(x, y, width, height)        
         #image.save(f"has_color_in_region_{int(time.time() * 1000)}.png")  # для отладки
+        dbg_read("has_color_in_region(x=%d, y=%d, w=%d, h=%d) -> %s (пикселей %d)",
+                 x, y, width, height, count >= min_pixels, count)
         return count >= min_pixels
 
     @staticmethod
@@ -281,14 +331,19 @@ class ScreenAnalyzer:
 
         Поиск идёт сверху вниз и слева направо. Если все пиксели совпадают, возвращается None.
         """
+        dbg_read("get_first_non_color_y_in_region(x=%d, y=%d, w=%d, h=%d, цвет=%s)",
+                 x, y, width, height, target_color)
         image = ScreenAnalyzer.capture_region(x, y, width, height)
 
         for row in range(height):
             for col in range(width):
                 pixel = image.getpixel((col, row))
                 if not ScreenAnalyzer.color_matches(pixel, target_color, tolerance):
+                    dbg_read("get_first_non_color_y_in_region() -> %d", y + row)
                     return y + row
 
+        dbg_read("get_first_non_color_y_in_region() -> None (вся область цвета %s)",
+                 target_color)
         return None
 
     # ------------------------------------------------------------------
@@ -463,6 +518,8 @@ class ScreenAnalyzer:
     @retry_forever
     def click_in_place(x: int, y: int, button: str = "left", clicks: int = 1, interval: float = 0.0) -> None:
         """Кликнуть левой/правой кнопкой мыши в указанное место."""
+        dbg_read("CLICK: клик %r (x%d) в точке экрана (%d, %d)",
+                 button, clicks, x, y)
         _guard_call_before_action()  # звонок: клик не должен попасть на «Принять»
         ScreenAnalyzer.move_mouse_to(x,y,duration=0.2)
         pyautogui.click(x=x, y=y, button=button, clicks=clicks, interval=interval)
@@ -474,6 +531,7 @@ class ScreenAnalyzer:
     @retry_forever
     def move_mouse_to(x: int, y: int, duration: float = 0.0) -> None:
         """Переместить мышь в указанное место за duration секунд."""
+        dbg_read("move_mouse_to(%d, %d, duration=%.2f)", x, y, duration)
         pyautogui.moveTo(x=x, y=y, duration=duration)
 
     @staticmethod
@@ -499,18 +557,22 @@ class ScreenAnalyzer:
     @retry_forever
     def get_clipboard_text() -> str:
         """Прочитать текстовый содержимое буфера обмена ("" если буфер пуст/не текст)."""
-        return pyperclip.paste() or ""
+        text = pyperclip.paste() or ""
+        dbg_read("get_clipboard_text() -> %r", text)
+        return text
 
     @staticmethod
     @retry_forever
     def set_clipboard_text(text: str) -> None:
         """Положить текст в буфер обмена (без ввода с клавиатуры)."""
+        dbg_read("set_clipboard_text(%r)", text)
         pyperclip.copy(text)
 
     @staticmethod
     @retry_forever
     def press_key(key: str) -> None:
         """Нажать клавишу (например, 'enter') или комбинацию (например, 'ctrl+c')."""
+        dbg_read("нажатие клавиши %r", key)
         _guard_call_before_action()  # звонок: нажатие ушло бы не туда
         if "+" in key:
             pyautogui.hotkey(*key.split("+"))
@@ -530,6 +592,8 @@ class ScreenAnalyzer:
                 f"direction должен быть {SCROLL_UP} (вверх) или {SCROLL_DOWN} (вниз), получено: {direction}"
             )
         _guard_call_before_action()  # звонок: прокрутка идёт не по тому окну
+        dbg_read("SCROLL: колёсико %d щелчков (направление %d) в точке экрана (%d, %d)",
+                 amount, direction, x, y)
         ScreenAnalyzer._do_scroll(x, y, direction, amount)
 
     @staticmethod
@@ -556,7 +620,9 @@ class ScreenAnalyzer:
             window.activate()
         except Exception:  # noqa: BLE001 - Windows может запретить поднятие окна
             # Запасной путь: кликнуть по заголовку окна
-            pyautogui.click(window.left + window.width // 2, window.top + 10)
+            click_x, click_y = window.left + window.width // 2, window.top + 10
+            dbg_read("activate_window: клик по заголовку окна (%d, %d)", click_x, click_y)
+            pyautogui.click(click_x, click_y)
 
     @staticmethod
     @retry_forever

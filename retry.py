@@ -39,6 +39,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Callable, TypeVar, cast
 
+import viber_config as cfg
+
 # Минск: постоянный UTC+3 (Беларусь не переводит часы с 2011 года).
 MINSK_TZ = timezone(timedelta(hours=3))
 
@@ -153,6 +155,14 @@ logging.basicConfig(
 )
 # staticmethod: logging вызывает converter как self.converter(ts) через класс
 logging.Formatter.converter = staticmethod(_minsk_converter)  # type: ignore[assignment]
+
+# Расширенная отладка чтения сообщений (cfg.DEBUG_READ_MESSAGES): поднимаем
+# уровень до DEBUG только у модулей проекта, чтобы строки отладки цепочки
+# чтения (префикс READ-DEBUG, см. ocr_screen.dbg_read) попадали в лог.
+# Сторонние библиотеки остаются на INFO и не заливают лог своими строками.
+if cfg.DEBUG_READ_MESSAGES:
+    for _dbg_name in ("ocr_screen", "viber_window", "main"):
+        logging.getLogger(_dbg_name).setLevel(logging.DEBUG)
 
 F = TypeVar("F", bound=Callable)
 
