@@ -46,7 +46,7 @@ import pytesseract
 
 import viber_config as cfg
 from ocr_screen import LANG, ScreenAnalyzer, _ensure_tesseract, dbg_read, set_call_guard
-from retry import retry_forever, save_error_screenshot
+from retry import log_failure, retry_forever
 from viber_config import CHAT_LIST_HOLIDAY_FIELD, CORRECTION_X, CORRECTION_Y, MESSAGES_SCROLL_BUTTON_ZONE, NEW_MESSAGES_ZONE, Point
 
 import logging
@@ -323,8 +323,8 @@ class ViberWindow:
         bx, by, bw, bh = bbox
         if not (cfg.CALL_DECLINE_MIN_SIZE <= bw <= cfg.CALL_DECLINE_MAX_SIZE
                 and cfg.CALL_DECLINE_MIN_SIZE <= bh <= cfg.CALL_DECLINE_MAX_SIZE):
-            logger.debug("Звонок: красная область %dx%d в зоне диалога — не кнопка",
-                         bw, bh)
+            dbg_read("Звонок: красная область %dx%d в зоне диалога — не кнопка",
+                     bw, bh)
             return None
         return x + bx + bw // 2, y + by + bh // 2
 
@@ -462,9 +462,9 @@ class ViberWindow:
         if (abs(window.width - cfg.WINDOW_WIDTH) <= cfg.WINDOW_SIZE_TOLERANCE
                 and abs(window.height - cfg.WINDOW_HEIGHT) <= cfg.WINDOW_SIZE_TOLERANCE):
             return False
-        logger.info("Окно Viber %dx%d — возвращаю стандартный размер %dx%d",
-                    window.width, window.height,
-                    cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT)
+        dbg_read("Окно Viber %dx%d — возвращаю стандартный размер %dx%d",
+                 window.width, window.height,
+                 cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT)
         window.resizeTo(cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT)
         time.sleep(cfg.CLICK_SETTLE_DELAY)
         return True
@@ -503,8 +503,8 @@ class ViberWindow:
             point = self._decline_button()
             if point is None:
                 break
-            logger.info("Входящий звонок — нажимаю красную кнопку «Отклонить» "
-                        "(попытка %d)", attempt)
+            dbg_read("Входящий звонок — нажимаю красную кнопку «Отклонить» "
+                     "(попытка %d)", attempt)
             ScreenAnalyzer.click_in_place(*point)
             time.sleep(cfg.CALL_DECLINE_DELAY)
             handled = True
@@ -518,8 +518,8 @@ class ViberWindow:
         for attempt in range(1, cfg.CALL_MAX_CLOSE_ATTEMPTS + 1):
             if not self.has_call_ended_screen():
                 break
-            logger.info("Экран «Вызов завершён» — нажимаю крестик (попытка %d)",
-                        attempt)
+            dbg_read("Экран «Вызов завершён» — нажимаю крестик (попытка %d)",
+                     attempt)
             ScreenAnalyzer.click_in_place(
                 *self._abs_pnt(self._call_ended_close_point())
             )
@@ -606,29 +606,29 @@ class ViberWindow:
         self.ensure_no_call()  # звонок мог прийти в любой момент
         if not self.has_update_button():
             return False
-        logger.info(
-            "Обновление Viber: найдена полоса «Доступно обновление!» — нажимаю"
-        )
+        dbg_read("Обновление Viber: найдена полоса «Доступно обновление!» — "
+                 "нажимаю")
         x, y = self._abs_pnt(cfg.BUTTON_UPDATE)
         ScreenAnalyzer.click_in_place(x, y)
         time.sleep(cfg.UPDATE_CLICK_DELAY)  # ждём реакции на клик
 
         if not self._wait_window_gone(cfg.UPDATE_GONE_TIMEOUT):
-            logger.warning(
-                "Обновление Viber: окно не закрылось за %.0f с — "
-                "обновление не запустилось?",
+            log_failure(
+                logger, "ViberWindow.handle_update", "update_window_not_gone",
+                "окно не закрылось за %.0f с — обновление не запустилось?",
                 cfg.UPDATE_GONE_TIMEOUT,
             )
             return True
         if not self._wait_window_present(cfg.UPDATE_RESTART_TIMEOUT):
-            logger.error(
-                "Обновление Viber: окно не появилось за %.0f с после установки",
+            log_failure(
+                logger, "ViberWindow.handle_update", "update_window_missing",
+                "окно не появилось за %.0f с после установки обновления",
                 cfg.UPDATE_RESTART_TIMEOUT,
             )
             return True
         time.sleep(cfg.UPDATE_LOAD_DELAY)  # полная прогрузка окна
         self.activate()
-        logger.info("Обновление Viber установлено — продолжаю работу как обычно")
+        dbg_read("Обновление Viber установлено — продолжаю работу как обычно")
         return True
 
     # ------------------------------------------------------------------
@@ -811,18 +811,25 @@ class ViberWindow:
         """
         self.scroll_chats_to_up()
         prev_signature = None
-        for page in range(cfg.CHAT_SEARCH_MAX_PAGES):
+        pages = 0            # сколько страниц списка просмотрели
+        end_of_list = False  # список кончился (страница перестала меняться)
+        for _ in range(cfg.CHAT_SEARCH_MAX_PAGES):
             lines = self.get_chat_list()
             signature = tuple(line.name for line in lines)
             if signature == prev_signature:
+                end_of_list = True
                 break
+            pages += 1
             prev_signature = signature
 
             if self.find_chat(name, lines=lines) is not None:
                 return True
 
             self.scroll_chats(cfg.SCROLL_DOWN, cfg.CHAT_SEARCH_SCROLL_AMOUNT)
-        logger.warning("find_and_open_chat: чат %r не найден", name)
+        log_failure(logger, "ViberWindow.find_and_open_chat", "chat_not_found",
+                    "чат %r не найден: просмотрено страниц %d из %d (%s)",
+                    name, pages, cfg.CHAT_SEARCH_MAX_PAGES,
+                    "конец списка" if end_of_list else "достигнут лимит страниц")
         return False
 
     def send_text_to_chat(self, name: str, text: str) -> bool:
@@ -990,9 +997,9 @@ class ViberWindow:
 
         num = 0     # количество прочитанных сообщений
         for page in range(cfg.MESSAGES_MAX_PAGES):
-            logger.debug('Страница -----------------------------------')
+            dbg_read("Страница -----------------------------------")
             segments, signature = self._scan_message_segments()
-            logger.debug('сегментов: %d',len(segments))
+            dbg_read("сегментов: %d", len(segments))
             dbg_read("get_messages: страница %d, сегментов %d", page, len(segments))
             
             if signature == prev_signature:
@@ -1002,7 +1009,7 @@ class ViberWindow:
 
             if not segments:
                 dbg_read("get_messages: на странице нет отрезков — стоп")
-                break
+                continue
 
             # дошли ли до границы чтения на этой странице (см. docstring)
             reached_boundary = False
@@ -1030,10 +1037,13 @@ class ViberWindow:
                     # запоминаем, чтобы прочитать его повторно в следующем цикле
                     text, fail_reason = self._wait_for_saved_file(text)
                     if not text:
-                        logger.warning(
-                            "Файл из чата не удалось сохранить (%s) — "
-                            "сообщение будет прочитано повторно",
-                            fail_reason,
+                        log_failure(
+                            logger, "ViberWindow.get_messages", "file_not_saved",
+                            "файл из чата не удалось сохранить (%s) — "
+                            "сообщение будет прочитано повторно; "
+                            "отрезок y=%d..%d, scan_x=%d, mine=%s",
+                            fail_reason, seg.top, seg.bottom, seg.scan_x,
+                            seg.is_mine,
                         )
                         continue
 
@@ -1113,7 +1123,13 @@ class ViberWindow:
                 None,
             )
             if chat_top is None:
-                logger.warning("Не найдена граница белой полосы закрепленного сообщения")
+                log_failure(
+                    logger, "ViberWindow._scan_message_segments",
+                    "pinned_boundary",
+                    "не найдена граница белой полосы закреплённого сообщения "
+                    "(зона экрана x=%d, y=%d, %dx%d, строк %d)",
+                    ax, ay, aw, ah, pinned_scan.height,
+                )
                 return [], ()
             ay += chat_top
             ah -= chat_top
@@ -1209,7 +1225,13 @@ class ViberWindow:
         # скан не должен выйти за правую границу окна
         width = min(cfg.MESS_TIME_SCAN_WIDTH, left + win_w - seg.scan_x)
         if seg.bottom <= y0 or width <= 0:
-            logger.warning("Некорректный отрезок для скана времени: %s", (seg.top, seg.bottom, seg.scan_x))
+            log_failure(
+                logger, "ViberWindow._read_message_time", "bad_segment",
+                "некорректный отрезок для скана времени: (top=%d, bottom=%d, "
+                "scan_x=%d, mine=%s), строк скана %d, ширина %d",
+                seg.top, seg.bottom, seg.scan_x, seg.is_mine,
+                cfg.MESS_TIME_SCAN_ROWS, width,
+            )
             return None
 
         strip = ScreenAnalyzer.capture_region(seg.scan_x, y0, width, seg.bottom - y0)
@@ -1239,16 +1261,21 @@ class ViberWindow:
         x, y = max(x, left), max(y, top)
         w, h = min(w, left + win_w - x), min(h, top + win_h - y)
         if w <= 0 or h <= 0:
-            logger.warning("Зона времени вне окна: край=%d, отрезок y=%d..%d",
-                           right, seg.top, seg.bottom)
+            log_failure(
+                logger, "ViberWindow._read_message_time", "time_zone_outside",
+                "зона времени вне окна: правый край %d, отрезок y=%d..%d "
+                "(mine=%s), зона времени x=%d, y=%d, %dx%d, окно (%d, %d, %dx%d)",
+                right, seg.top, seg.bottom, seg.is_mine, x, y, w, h,
+                left, top, win_w, win_h,
+            )
             return None
 
         # 3. OCR: время — одна строка, режим одной строки надёжнее обычного
         text = ScreenAnalyzer.get_string_from_region(x,y,w,h)
         parsed = self._parse_message_time(text)
         
-        logger.debug("Время отрезка y=%d..%d (правый край %d, зона %d,%d %dx%d): %r -> %s",
-                     seg.top, seg.bottom, right, x, y, w, h, text, parsed)
+        dbg_read("Время отрезка y=%d..%d (правый край %d, зона %d,%d %dx%d): %r -> %s",
+                 seg.top, seg.bottom, right, x, y, w, h, text, parsed)
         return parsed
 
     @staticmethod
@@ -1427,8 +1454,8 @@ class ViberWindow:
                 # Y нужной строки = верх меню + номер строки * высота пункта
                 row_bottom = min(y0 + (target + 1) * item_h, y1)
                 row_bottom = max(row_bottom, y0 + 1)
-                logger.debug("Меню (%d,%d)-(%d,%d), строк %d, пункт %d",
-                                x0, y0, x1, y1, len(rows), target)
+                dbg_read("Меню (%d,%d)-(%d,%d), строк %d, пункт %d",
+                         x0, y0, x1, y1, len(rows), target)
                 dbg_read("_find_button_copy() -> меню (%d,%d)-(%d,%d), пункт %r",
                          x0, y0, x1, y1, rows[target])
                 return x0, row_bottom, x1 - x0, item_h, rows[target]
@@ -1446,17 +1473,19 @@ class ViberWindow:
         # target = None #min(max(row_no - 1, 0), len(rows) - 1)
     
 
-        logger.warning("%d: Контекстное меню не найдено рядом с точкой (%d, %d) - квадрат %d, %d, %d, %d",
-                       int(time.time() * 1000), click_x, click_y, dx0, dy0, dx1, dy1 )
-        # скрин ВСЕГО экрана: рамкой обводится последний проверенный
-        # прямоугольник меню, а если меню так и не нашлось — квадрат
-        # вокруг точки клика
-        if dx0 or dy0 or dx1 or dy1:
-            region = (dx0, dy0, dx1 - dx0, dy1 - dy0)
-        else:
-            region = (click_x - 60, click_y - 60, 120, 120)
-        save_error_screenshot("ViberWindow._find_button_copy",
-                              "menu_not_found", region)
+        # Внештатная ситуация: меню не показалось (или не похоже на меню).
+        # В лог уходят максимум подробностей + два изображения из errors/:
+        # снимок последней сканированной области (последний проверенный
+        # прямоугольник меню либо вся лента, если прямоугольников не было)
+        # и снимок всего экрана с рамкой этой области.
+        log_failure(
+            logger, "ViberWindow._find_button_copy", "menu_not_found",
+            "контекстное меню не найдено рядом с точкой (%d, %d), mine=%s: "
+            "последний проверенный прямоугольник (%d, %d)-(%d, %d), "
+            "зона ленты сообщений (x=%d, y=%d, %dx%d)",
+            click_x, click_y, is_mine, dx0, dy0, dx1, dy1,
+            left, top, win_w, win_h,
+        )
         return None
 
     @staticmethod
@@ -1519,9 +1548,9 @@ class ViberWindow:
         found = self._find_button_copy(x, y, seg.is_mine)
         if found is None:
             ScreenAnalyzer.press_key("esc")  # закрыть меню
-            logger.warning("Не удалось скопировать сообщение в точке (%d, %d): пункт меню не найден",
-                           x, y)
-            dbg_read("_copy_message_text() -> пункт меню не найден, возврат \"\"")
+            # причина и изображения уже записаны в _find_button_copy
+            dbg_read("_copy_message_text() -> пункт меню не найден в точке "
+                     "(%d, %d), возврат \"\"", x, y)
             return "", False
 
         menu_xmin, menu_ymax, menu_width, item_height, item_text = found
@@ -1548,7 +1577,12 @@ class ViberWindow:
 
         text = ScreenAnalyzer.get_clipboard_text().strip()
         if not text:
-            logger.warning("Не удалось скопировать %r в точке (%d, %d)", item_text, x, y)
+            log_failure(
+                logger, "ViberWindow._copy_message_text", "clipboard_empty",
+                "пункт %r нажат в точке (%d, %d), но буфер обмена пуст — "
+                "текст сообщения не получен (отрезок y=%d..%d, scan_x=%d, mine=%s)",
+                item_text, x, y, seg.top, seg.bottom, seg.scan_x, seg.is_mine,
+            )
         dbg_read("_copy_message_text() -> пункт %r, текст %r", item_text, text[:120])
         return text, False
 
@@ -1671,7 +1705,10 @@ class ViberWindow:
         """
         folder = cfg.SAVE_FOLDER
         if not folder.is_dir():
-            logger.warning("Папка сохранения не найдена: %s", folder)
+            log_failure(logger, "ViberWindow._resolve_saved_file",
+                        "save_folder_missing",
+                        "папка сохранения не найдена: %s (имя из диалога: %r)",
+                        folder, file_name)
             return ""
 
         wanted = file_name.strip().lower()
@@ -1697,8 +1734,11 @@ class ViberWindow:
                 break
             time.sleep(0.2)
 
-        logger.warning("Сохранённый файл не найден в %s за %.0f с (имя из диалога: %r)",
-                       folder, cfg.SAVE_RESOLVE_WAIT, file_name)
+        log_failure(
+            logger, "ViberWindow._resolve_saved_file", "saved_file_missing",
+            "сохранённый файл не найден в %s за %.0f с (имя из диалога: %r)",
+            folder, cfg.SAVE_RESOLVE_WAIT, file_name,
+        )
         return ""
 
     @retry_forever
@@ -1718,13 +1758,21 @@ class ViberWindow:
 
         folder = cfg.SAVE_FOLDER
         if not folder.is_dir():
-            logger.warning("Папка загрузок не найдена: %s", folder)
+            log_failure(logger, "ViberWindow._find_downloaded_file",
+                        "download_folder_missing",
+                        "папка загрузок не найдена: %s", folder)
             return ""
         fresh = [p for p in folder.iterdir()
                  if p.is_file()
                  and p.stat().st_mtime >= clicked_at - cfg.DOWNLOAD_MTIME_TOLERANCE]
         if not fresh:
-            logger.warning("После «Загрузить» не появился новый файл в %s", folder)
+            log_failure(
+                logger, "ViberWindow._find_downloaded_file", "file_not_downloaded",
+                "после «Загрузить» не появился новый файл в %s за %.0f с "
+                "(допуск mtime %.1f с, файлов в папке: %d)",
+                folder, cfg.DOWNLOAD_WAIT, cfg.DOWNLOAD_MTIME_TOLERANCE,
+                sum(1 for p in folder.iterdir() if p.is_file()),
+            )
             return ""
         result = str(max(fresh, key=lambda p: p.stat().st_mtime))
         return result
@@ -1777,7 +1825,8 @@ class ViberWindow:
         """
         file_path = Path(path)
         if not file_path.is_file():
-            logger.error("send_file: файла нет на диске: %s", path)
+            log_failure(logger, "ViberWindow.send_file", "file_missing",
+                        "файла нет на диске: %s — отправка прервана", path)
             return False
         if is_photo is None:
             is_photo = file_path.suffix.lower() in _PHOTO_EXTS
@@ -1838,8 +1887,12 @@ class ViberWindow:
         # заголовок (сдвиг CHAT_HEADER_COORD[1]) может вылезать за зону
         row_top = position[1] - cfg.CHAT_HEADER_COORD[1]
         if not (x0 <= position[0] < x0 + w and y0 <= row_top < y0 + h):
-            logger.warning("Позиция %s (строка с верхом %d) вне зоны списка чатов — клика не было",
-                           position, row_top)
+            log_failure(
+                logger, "ViberWindow.click_chat_at", "position_out_of_zone",
+                "позиция %s (строка с верхом %d) вне зоны списка чатов "
+                "(зона %d, %d, %dx%d) — клика не было",
+                position, row_top, x0, y0, w, h,
+            )
             dbg_read("click_chat_at() -> позиция вне зоны списка чатов, клика не было")
             return False
         # кликаем в центр заголовка строки

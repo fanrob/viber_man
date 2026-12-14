@@ -9,6 +9,7 @@ import server_client
 import viber_config as cfg
 import viber_window
 from ocr_screen import dbg_read
+from retry import log_failure
 
 
 viber = viber_window.ViberWindow()
@@ -150,8 +151,9 @@ def flush_incoming(conn: sqlite3.Connection) -> None:
         try:
             if is_file:
                 if not Path(text).is_file():
-                    logger.error("Файл %r пропал — строка %s убрана из очереди",
-                                 text, msg_id)
+                    log_failure(logger, "flush_incoming", "queued_file_missing",
+                                "файл %r пропал — строка %s убрана из очереди",
+                                text, msg_id)
                 else:
                     server_client.send_attachment(
                         path=text,
@@ -188,8 +190,9 @@ def flush_incoming(conn: sqlite3.Connection) -> None:
                 break
         except OSError as exc:
             # файл не читается с диска — повтор не поможет
-            logger.error("Строка %s: файл не читается (%s) — убрана из очереди",
-                         msg_id, exc)
+            log_failure(logger, "flush_incoming", "file_unreadable",
+                        "строка %s: файл не читается — убрана из очереди: %s: %s",
+                        msg_id, type(exc).__name__, exc, exc=exc)
         conn.execute(
             "DELETE FROM pending_server_messages WHERE msg_id = ?", (msg_id,)
         )
@@ -274,8 +277,11 @@ def outbox_poll_loop() -> None:
             try:
                 delivered = deliver_to_viber(message)
             except Exception as exc:  # noqa: BLE001 — поток не должен умирать
-                logger.error("Отправка outbox_id=%s прервана: %s: %s",
-                             message.get("outbox_id"), type(exc).__name__, exc)
+                log_failure(
+                    logger, "outbox_poll_loop", "send_interrupted",
+                    "отправка outbox_id=%s прервана: %s: %s",
+                    message.get("outbox_id"), type(exc).__name__, exc, exc=exc,
+                )
                 delivered = False
             if delivered:
                 server_client.ack_sent(message["outbox_id"])
@@ -315,9 +321,11 @@ if __name__ == "__main__":
                     ]
                     for chat in unread:
                         if not viber.click_chat_at(chat.position):
-                            logger.warning(
-                                "Не удалось открыть чат по позиции %s",
-                                chat.position,
+                            log_failure(
+                                logger, "main.click_chat_at", "chat_click_failed",
+                                "не удалось открыть чат по позиции %s "
+                                "(имя из списка: %r)",
+                                chat.position, chat.name,
                             )
                             continue
 
@@ -326,12 +334,15 @@ if __name__ == "__main__":
                             or chat.name.strip()
                         )
                         if not chat_name:
-                            logger.error(
-                                "Не удалось определить имя чата; "
-                                "сообщения не отправлены"
+                            log_failure(
+                                logger, "main.get_opened_chat_name",
+                                "chat_name_unknown",
+                                "не удалось определить имя чата (позиция %s, "
+                                "имя из списка: %r) — сообщения не отправлены",
+                                chat.position, chat.name,
                             )
                             continue
-                        logger.info("Обнаружено новое в чате %s", chat_name)
+                        dbg_read("Обнаружено новое в чате %s", chat_name)
 
                         # читаем снизу вверх все новые сообщения (их может быть
                         # 2 и больше подряд), пока не упрёмся в моё сообщение
@@ -359,13 +370,15 @@ if __name__ == "__main__":
                                 # по серверу текст не ездит
                                 file_path = Path(message.text)
                                 if not file_path.is_file():
-                                    logger.warning(
-                                        "Файл %s из чата %s не найден на диске "
-                                        "— в очередь не поставлен",
-                                        message.text, chat_name,
+                                    log_failure(
+                                        logger, "main.get_messages",
+                                        "chat_file_missing",
+                                        "файл из чата %s не найден на диске "
+                                        "— в очередь не поставлен: %s",
+                                        chat_name, message.text,
                                     )
                                     continue
-                                logger.info(
+                                dbg_read(
                                     "Сохранено фото/видео/файл из чата %s "
                                     "в файл %s",
                                     chat_name, file_path.name,
@@ -377,10 +390,14 @@ if __name__ == "__main__":
                                 remember(conn, chat_name, message.text)
                                 continue
                             if not message.text.strip():
-                                logger.warning(
-                                    "Пустое сообщение из чата %r пропущено "
-                                    "(вложения API не принимает)",
-                                    chat_name,
+                                log_failure(
+                                    logger, "main.get_messages",
+                                    "empty_message",
+                                    "пустое сообщение из чата %r пропущено "
+                                    "(вложения API не принимает; время %s, "
+                                    "is_mine=%s, is_file=%s)",
+                                    chat_name, message.time, message.is_mine,
+                                    message.is_file,
                                 )
                                 continue
                             queue_incoming(
@@ -395,8 +412,10 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             conn.close()
             break
-        except Exception:
-            logger.exception("Ошибка итерации главного цикла")
+        except Exception as exc:  # noqa: BLE001 — цикл не должен умирать
+            log_failure(logger, "main", "iteration_failed",
+                        "ошибка итерации главного цикла: %s: %s",
+                        type(exc).__name__, exc, exc=exc)
 
         try:
             time.sleep(POLL_INTERVAL)

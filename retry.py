@@ -9,21 +9,28 @@
 
 Каждая неудачная попытка пишется в лог одной строкой вида:
 
-    29.11.2026 14:03:12 [ERROR] ocr_screen: capture_region — попытка 1: PermissionError: ...
+    29.11.2026 14:03:12 [ERROR] ocr_screen: capture_region: попытка 1: PermissionError: ... — область действия: x=100, y=200, 300x300 — снимок области скана (x=100, y=200, 300x300): ...errors\\scan_capture_region_29112026_140312.png — весь экран: ...errors\\capture_region_29112026_140312.png
 
-то есть «время по Минску (человеческое) — функция — текст ошибки».
+то есть «время по Минску — имя функции — попытка и текст ошибки — область
+действия по аргументам функции — имена изображений в errors/». На ПЕРВОЙ
+ошибке одного вызова к строке добавляется ещё и полный стек вызовов
+(traceback); повторы того же вызова — только текст.
 
-При ПЕРВОЙ ошибке внутри одного вызова функции дополнительно снимается
-скриншот ВСЕГО экрана в папку errors/ рядом с этим файлом, и путь к нему
-указывается в строке лога:
+ВНЕШТАТНЫЕ СИТУАЦИИ (меню не найдено, файл не сохранился, ошибка
+сканирования и т.п.) логируются одной функцией log_failure — её же
+использует retry_forever. В строку ERROR попадает максимум информации о
+сбое плюс имена двух изображений в папке errors/:
 
-    ... capture_region — попытка 1: PermissionError: ... — скриншот: ...errors\\capture_region_29112026_140312.png
+    * снимок последней сканированной области — тот кадр, с которым работала
+      функция; если кадра нет (скана ещё не было либо захват не удался) —
+      новый снимок тех же координат;
+    * снимок ВСЕГО экрана — снимается всегда, даже когда сканирования не
+      было (сбой мог произойти вне скана), рамкой на нём обводится область
+      последнего сканирования.
 
-Если у функции известны координаты области (аргументы x, y [width, height]),
-на скрин дорисовывается красная рамка этой области — сразу видно, с чем
-работала функция. Повторные попытки того же вызова и вызовы,
-повторяющиеся чаще ERROR_SCREENSHOT_INTERVAL секунд с той же функцией и
-той же ошибкой, — только текстовый лог (иначе папка забьётся кадрами).
+Оба снимаются не чаще ERROR_SCREENSHOT_INTERVAL секунд на пару
+«функция / тип события» — иначе при затянувшемся сбое папка забьётся
+кадрами (в строке лога это тоже отмечается).
 
 Настройки логов (формат с временем по Минску) применяются здесь же, чтобы
 все точки входа (main.py, telegram_bot.py, ocr_screen.py) логировали
@@ -82,36 +89,45 @@ def _region_from_args(func: Callable, args: tuple, kwargs: dict) -> tuple[int, i
     return (x - 30, y - 30, 60, 60)
 
 
-def save_error_screenshot(func_name: str, kind: str,
-                          region: tuple[int, int, int, int] | None = None) -> Path | None:
-    """Скриншот ВСЕГО экрана при ошибке (см. ERROR_SCREENSHOT_INTERVAL).
+def _safe_name(func_name: str) -> str:
+    """Имя функции, пригодное для имени файла."""
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in func_name)
 
-    Args:
-        func_name: имя функции — попадает в имя файла.
-        kind: тип ошибки/события — участвует в ключе ограничителя частоты.
-        region: (x, y, w, h) область в координатах экрана — обводится
-            красной рамкой на скриншоте; None — без рамки.
 
-    Returns:
-        Путь к сохранённому файлу, либо None — скриншот не понадобился
-        (такой же был недавно) или экран снять не удалось.
+def _throttle(key: tuple[str, str]) -> bool:
+    """Разрешён ли снимок экрана для пары (функция, тип события).
+
+    False — такой же снимок уже делался меньше ERROR_SCREENSHOT_INTERVAL
+    секунд назад (главный цикл опрашивает экран каждые доли секунды, иначе
+    при длительном сбое папка errors/ забьётся кадрами).
     """
-    key = (func_name, kind)
     now = time.monotonic()
     with _screenshot_lock:
         last = _last_screenshots.get(key)
         if last is not None and now - last < ERROR_SCREENSHOT_INTERVAL:
-            return None
+            return False
         _last_screenshots[key] = now
+    return True
+
+
+def _grab_full_screen(func_name: str,
+                      region: tuple[int, int, int, int] | None = None) -> Path | None:
+    """Снимок ВСЕГО экрана в errors/ (частоту проверяет _throttle).
+
+    Args:
+        func_name: имя функции — попадает в имя файла.
+        region: (x, y, w, h) область в координатах экрана — обводится
+            красной рамкой на скриншоте; None — без рамки.
+
+    Returns:
+        Путь к файлу либо None, если экран снять не удалось.
+    """
     try:
         import mss
         from PIL import Image, ImageDraw
 
         stamp = datetime.now().strftime("%d%m%Y_%H%M%S_%f")[:-3]
-        safe_name = "".join(
-            c if c.isalnum() or c in "._-" else "_" for c in func_name
-        )
-        path = ERRORS_FOLDER / f"{safe_name}_{stamp}.png"
+        path = ERRORS_FOLDER / f"{_safe_name(func_name)}_{stamp}.png"
         ERRORS_FOLDER.mkdir(exist_ok=True)
         with mss.mss() as sct:
             mon = sct.monitors[0]  # 0 = объединённая область всех мониторов
@@ -132,9 +148,164 @@ def save_error_screenshot(func_name: str, kind: str,
                     )
             img.save(path)
         return path
-    except Exception:  # noqa: BLE001 — сбой экрана не должен ронять повтор
+    except Exception:  # noqa: BLE001 — сбой экрана не должен ронять лог
         return None
 
+
+def save_error_screenshot(func_name: str, kind: str,
+                          region: tuple[int, int, int, int] | None = None) -> Path | None:
+    """Скриншот ВСЕГО экрана при ошибке (см. ERROR_SCREENSHOT_INTERVAL).
+
+    Args:
+        func_name: имя функции — попадает в имя файла.
+        kind: тип ошибки/события — участвует в ключе ограничителя частоты.
+        region: (x, y, w, h) область в координатах экрана — обводится
+            красной рамкой на скриншоте; None — без рамки.
+
+    Returns:
+        Путь к сохранённому файлу, либо None — скриншот не понадобился
+        (такой же был недавно) или экран снять не удалось.
+    """
+    if not _throttle((func_name, kind)):
+        return None
+    return _grab_full_screen(func_name, region)
+
+
+# ---------------------------------------------------------------------------
+# Последний кадр сканирования экрана (для лога внештатных ситуаций)
+# ---------------------------------------------------------------------------
+
+# Обновляется ocr_screen.ScreenAnalyzer.capture_region:
+#   * _last_scan      — последний УДАЧНЫЙ кадр области (x, y, w, h, изображение);
+#   * _scan_attempt   — координаты области, которую сканируют прямо сейчас
+#                       (запоминаются ДО захвата, чтобы при сбое захвата
+#                       можно было повторить снимок с теми же координатами).
+_scan_lock = threading.Lock()
+_last_scan: tuple[int, int, int, int, object] | None = None
+_scan_attempt: tuple[int, int, int, int] | None = None
+
+
+def record_scan_attempt(x: int, y: int, width: int, height: int) -> None:
+    """Запомнить координаты области, которую начинают сканировать."""
+    global _scan_attempt
+    with _scan_lock:
+        _scan_attempt = (x, y, width, height)
+
+
+def record_scan(x: int, y: int, width: int, height: int, image) -> None:
+    """Запомнить удачный кадр области экрана — «последнее изображение скана».
+
+    Args:
+        x, y, width, height: координаты области в системе экрана.
+        image: изображение области (PIL.Image) либо None.
+    """
+    global _last_scan
+    with _scan_lock:
+        _last_scan = (x, y, width, height, image)
+
+
+def _save_last_scan_image(func_name: str) -> tuple[tuple[int, int, int, int] | None, Path | None]:
+    """Сохранить в errors/ снимок последней сканированной области экрана.
+
+    Берётся последний удачный кадр скана; если его нет (скана ещё не было
+    либо захват не удался) — делается новый снимок тех же координат, что
+    сканировались в последний раз.
+
+    Returns:
+        ((x, y, w, h), путь) — область и файл снимка;
+        (None, None) — сканирования не было вовсе;
+        (область, None) — кадр снять не удалось (координаты всё равно
+        пригодятся, чтобы обвести область на скриншоте всего экрана).
+    """
+    with _scan_lock:
+        scan, attempt = _last_scan, _scan_attempt
+    if scan is not None:
+        x, y, width, height, image = scan
+    elif attempt is not None:
+        x, y, width, height = attempt
+        image = None
+    else:
+        return None, None
+    region = (x, y, width, height)
+    try:
+        if image is None:
+            import mss
+            from PIL import Image
+
+            with mss.mss() as sct:
+                shot = sct.grab({"left": x, "top": y,
+                                 "width": width, "height": height})
+                image = Image.frombytes("RGB", shot.size, shot.rgb)
+        stamp = datetime.now().strftime("%d%m%Y_%H%M%S_%f")[:-3]
+        path = ERRORS_FOLDER / f"scan_{_safe_name(func_name)}_{stamp}.png"
+        ERRORS_FOLDER.mkdir(exist_ok=True)
+        image.save(path)
+        return region, path
+    except Exception:  # noqa: BLE001 — сбой экрана не должен ронять лог
+        return region, None
+
+
+def log_failure(log: logging.Logger, func_name: str, kind: str,
+                message: str, *args, exc: BaseException | None = None) -> None:
+    """Лог внештатной ситуации: максимум информации о сбое + изображения.
+
+    В одну строку ERROR пишется:
+
+        <имя функции>: <сообщение с подстановкой args> —
+        снимок области скана (x, y, WxH): <файл> — весь экран: <файл>
+
+    и, если передан exc, полный стек вызовов (traceback) этой ошибки.
+
+    Изображения (оба в errors/):
+        * снимок последней сканированной области — тот кадр, с которым
+          работала функция; если кадра нет — новый снимок тех же координат;
+        * снимок ВСЕГО экрана — снимается всегда, даже когда сканирования
+          не было (сбой мог произойти вне скана).
+
+    Снимки делаются не чаще ERROR_SCREENSHOT_INTERVAL секунд на пару
+    (func_name, kind); при пропуске об этом пишется в той же строке.
+
+    Args:
+        log: логгер (обычно logging.getLogger(__name__) вызывающего модуля).
+        func_name: имя функции/события — префикс строки и имя файлов.
+        kind: тип события — участвует в ключе ограничителя частоты.
+        message: текст сообщения (заполнители %s/%d — в args).
+        *args: значения подстановки в message.
+        exc: исключение — если задан, к строке добавляется traceback.
+    """
+    throttled = not _throttle((func_name, kind))
+    region: tuple[int, int, int, int] | None = None
+    region_path: Path | None = None
+    screen_path: Path | None = None
+    if not throttled:
+        region, region_path = _save_last_scan_image(func_name)
+        screen_path = _grab_full_screen(func_name, region)
+
+    text = message % args if args else message
+    parts = [f"{func_name}: {text}"]
+    if throttled:
+        parts.append(
+            "скриншоты не снимались (не чаще одного раза в "
+            f"{int(ERROR_SCREENSHOT_INTERVAL)} с на пару «функция / тип события»)"
+        )
+    else:
+        if region is None:
+            parts.append("сканирования экрана не было")
+        elif region_path is not None:
+            parts.append(
+                f"снимок области скана (x={region[0]}, y={region[1]}, "
+                f"{region[2]}x{region[3]}): {region_path}"
+            )
+        else:
+            parts.append(
+                f"область скана (x={region[0]}, y={region[1]}, "
+                f"{region[2]}x{region[3]}): снимок не снят"
+            )
+        if screen_path is not None:
+            parts.append(f"весь экран: {screen_path}")
+        else:
+            parts.append("снимок всего экрана не снят")
+    log.error(" — ".join(parts), exc_info=exc)
 
 
 def _minsk_converter(ts: float | None = None) -> time.struct_time:
@@ -174,19 +345,19 @@ def retry_forever(func: F) -> F:
     клавиатуры, окнам и т.д.), кроме KeyboardInterrupt/SystemExit — по ним
     выход работает как обычно.
 
-    Каждая неудачная попытка логируется строкой
-    «время по Минску — имя функции — текст ошибки». На первой ошибке
-    одного вызова дополнительно снимается скриншот ВСЕГО экрана в errors/
-    с рамкой области действия функции (путь указывается в строке лога);
-    повторы того же вызова и слишком частые ошибки — только текст
-    (см. ERROR_SCREENSHOT_INTERVAL).
+    Каждая неудачная попытка логируется через log_failure строкой
+    «время по Минску — имя функции — попытка N — тип и текст ошибки», к
+    которой добавляются имена изображений в errors/ (снимок последней
+    сканированной области и снимок всего экрана) и область действия функции
+    по её аргументам. На ПЕРВОЙ ошибке одного вызова к строке добавляется
+    ещё и полный стек вызовов (traceback); повторы того же вызова и слишком
+    частые ошибки — только текст (см. ERROR_SCREENSHOT_INTERVAL).
     """
     log = logging.getLogger(getattr(func, "__module__", __name__))
 
     @wraps(func)
     def wrapper(*args, **kwargs):
         attempt = 0
-        shot_taken = False  # скриншот в ЭТОМ вызове уже пробовали снять
         while True:
             try:
                 return func(*args, **kwargs)
@@ -195,24 +366,18 @@ def retry_forever(func: F) -> F:
             except Exception as exc:  # noqa: BLE001 — временный сбой, повторяем
                 attempt += 1
                 name = getattr(func, "__qualname__", func.__name__)
-                shot = None
-                if not shot_taken:
-                    shot_taken = True
-                    # весь экран + рамка области действия (по аргументам)
-                    shot = save_error_screenshot(
-                        name, type(exc).__name__,
-                        _region_from_args(func, args, kwargs),
-                    )
-                if shot is not None:
-                    log.error(
-                        "%s — попытка %d: %s: %s — скриншот: %s",
-                        name, attempt, type(exc).__name__, exc, shot,
-                    )
-                else:
-                    log.error(
-                        "%s — попытка %d: %s: %s",
-                        name, attempt, type(exc).__name__, exc,
-                    )
+                # область действия функции по её аргументам (x, y [, w, h])
+                hint = _region_from_args(func, args, kwargs)
+                where = ("" if hint is None else
+                         " — область действия: x=%d, y=%d, %dx%d" % hint)
+                log_failure(
+                    log, name, type(exc).__name__,
+                    "попытка %d: %s: %s%s",
+                    attempt, type(exc).__name__, exc, where,
+                    # traceback — только на первой ошибке вызова, иначе при
+                    # затянувшемся сбое лог заливался бы стеками
+                    exc=exc if attempt == 1 else None,
+                )
                 time.sleep(RETRY_DELAY)
 
     return cast(F, wrapper)

@@ -26,7 +26,7 @@ import pytesseract
 from PIL import Image, ImageChops
 
 import viber_config as cfg
-from retry import retry_forever
+from retry import retry_forever, record_scan, record_scan_attempt
 
 DEBUG_SAVE_REGION = False  # сохранять снимки распознаваемых областей в region_*.png (отладка OCR)
 
@@ -128,18 +128,25 @@ class ScreenAnalyzer:
         """Снимок прямоугольной области экрана по координатам x, y, width, height."""
         dbg_read("capture_region(x=%d, y=%d, w=%d, h=%d): чтение области экрана",
                  x, y, width, height)
+        region = {
+            "left": max(0, x),
+            "top": max(0, y),
+            "width": max(1, width),
+            "height": max(1, height),
+        }
+        # координаты — ДО захвата: если снимок не удался, по ним можно
+        # повторить кадр при логировании сбоя (см. retry.log_failure)
+        record_scan_attempt(region["left"], region["top"],
+                            region["width"], region["height"])
         with mss.mss() as sct:
-            region = {
-                "left": max(0, x),
-                "top": max(0, y),
-                "width": max(1, width),
-                "height": max(1, height),
-            }
             shot = sct.grab(region)
             img = Image.frombytes("RGB", shot.size, shot.rgb)
-            if DEBUG_SAVE_REGION:
-                img.save(f"captregion_{int(time.time() * 1000)}.png")    
-            return img
+        # удачный кадр — «последнее изображение сканирования» для лога сбоев
+        record_scan(region["left"], region["top"],
+                    region["width"], region["height"], img)
+        if DEBUG_SAVE_REGION or cfg.DEBUG_READ_MESSAGES:
+            img.save(f"captregion_{int(time.time() * 1000)}.png")    
+        return img
 
     @staticmethod
     @retry_forever
