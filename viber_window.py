@@ -1605,7 +1605,7 @@ class ViberWindow:
             повторно.
         """
         if not path:
-            return "", "имя файла не получено"
+            return "", "путь из окна сохранения пуст (файл не найден)"
         file_path = Path(path)
         deadline = time.monotonic() + timeout
         while True:
@@ -1617,28 +1617,133 @@ class ViberWindow:
                 return "", f"файл не появился на диске ({path})"
             time.sleep(0.2)
 
+    @staticmethod
+    def _save_window():
+        """Открытое окно сохранения/подтверждения замены (или None)."""
+        for title in (*cfg.SAVE_CONFIRM_TITLES, *cfg.SAVE_DIALOG_TITLES):
+            windows = pyautogui.getWindowsWithTitle(title)
+            if windows:
+                return windows[0]
+        return None
+
+    @staticmethod
+    def _save_window_titles() -> str:
+        """Заголовки открытых окон сохранения (для строк диагностики)."""
+        titles = []
+        for title in (*cfg.SAVE_CONFIRM_TITLES, *cfg.SAVE_DIALOG_TITLES):
+            for window in pyautogui.getWindowsWithTitle(title):
+                try:
+                    titles.append(window.title)
+                except Exception:  # noqa: BLE001 - окно закрылось при чтении
+                    continue
+        return ", ".join(repr(t) for t in titles) if titles else "нет"
+
+    @staticmethod
+    def _close_save_windows() -> None:
+        """Закрыть Esc забытые окна сохранения прошлой попытки.
+
+        Без этого окна накапливались бы: новое открывалось поверх старого,
+        Enter уходил не в то окно, и файл не записывался вовсе.
+        """
+        for _ in range(3):
+            window = ViberWindow._save_window()
+            if window is None:
+                return
+            try:
+                title = window.title
+            except Exception:  # noqa: BLE001 - окно закрылось при чтении
+                return
+            dbg_read("_close_save_windows: закрываю забытое окно %r", title)
+            ScreenAnalyzer.press_key("esc")
+            time.sleep(cfg.CLICK_SETTLE_DELAY)
+            if not pyautogui.getWindowsWithTitle(title):
+                return
+        log_failure(logger, "ViberWindow._close_save_windows", "save_windows_stale",
+                    "окна сохранения не закрываются Esc: %s",
+                    ViberWindow._save_window_titles())
+
+    @staticmethod
+    def _activate_dialog(window) -> None:
+        """Вывести окно диалога на передний план (клавиши должны идти в него)."""
+        try:
+            title = window.title
+        except Exception:  # noqa: BLE001 - окно закрылось при чтении
+            dbg_read("_activate_dialog: окно уже недоступно")
+            return
+        try:
+            window.activate()
+        except Exception:  # noqa: BLE001 - Windows может запретить поднятие окна
+            dbg_read("_activate_dialog: activate() не сработал для %r, клик по заголовку",
+                     title)
+            try:
+                pyautogui.click(window.left + max(window.width // 2, 1), window.top + 10)
+            except Exception:  # noqa: BLE001 - окно могло закрыться
+                dbg_read("_activate_dialog: окно %r уже недоступно", title)
+        time.sleep(cfg.CLICK_SETTLE_DELAY)
+
     @retry_forever
     def _save_file_via_dialog(self) -> str:
         """Сохранить файл через окно Windows, вызванное пунктом «Сохранить как».
 
         Алгоритм:
+            0) создаём SAVE_FOLDER (если её нет — окно сохранения не найдёт
+               путь) и закрываем забытые окна прошлой попытки;
             1) ждём появления окна сохранения (константа SAVE_DIALOG_WAIT);
             2) копируем из выделенного в нём поля имени файла его содержимое
                (Ctrl+C) — это и есть имя сохраняемого файла;
-            3) делаем снимок папки (см. _snapshot_folder) — по нему потом
+            3) вписываем в поле имени ПОЛНЫЙ путь SAVE_FOLDER/<имя>: папка
+               окна сохранения неизвестна и может не совпадать с SAVE_FOLDER,
+               а файл обязан попасть именно в SAVE_FOLDER;
+            4) делаем снимок папки (см. _snapshot_folder) — по нему потом
                найдём именно появившийся/перезаписанный файл;
-            4) программно нажимаем Enter (сохранить);
-            5) если файл с таким именем уже есть — подтверждаем замену
+            5) программно нажимаем Enter (сохранить);
+            6) если файл с таким именем уже есть — подтверждаем замену
                (см. _confirm_save_replace: Влево, затем Enter);
-            6) возвращаем полный путь к файлу (см. _resolve_saved_file).
+            7) возвращаем полный путь к файлу (см. _resolve_saved_file).
 
         Returns:
             Путь к сохранённому файлу или "", если определить его не удалось.
         """
+        folder = cfg.SAVE_FOLDER
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log_failure(logger, "ViberWindow._save_file_via_dialog",
+                        "save_folder_create_failed",
+                        "не удалось создать папку сохранения %s: %s",
+                        folder, exc, exc=exc)
+
+        self._close_save_windows()              # остатки прошлой попытки
         time.sleep(cfg.SAVE_DIALOG_WAIT)          # ждём, пока окно появится
         ScreenAnalyzer.press_key("ctrl+c")        # имя файла (поле выделено)
         time.sleep(cfg.SEND_KEY_DELAY)
         file_name = ScreenAnalyzer.get_clipboard_text().strip()  # "" — не скопировалось
+        dbg_read("_save_file_via_dialog: имя из окна сохранения %r (папка %s)",
+                 file_name, folder)
+
+        if file_name:
+            # поле имени всё ещё в фокусе (именно из него копировали) —
+            # заменяем содержимое на полный путь, чтобы файл попал в SAVE_FOLDER
+            target = str(folder / file_name)
+            ScreenAnalyzer.press_key("ctrl+a")
+            time.sleep(cfg.SEND_KEY_DELAY)
+            ScreenAnalyzer.type_text_clipboard(target)
+            time.sleep(cfg.SEND_KEY_DELAY)
+            # проверяем, что путь действительно лёг в поле имени: копируем
+            # содержимое поля обратно и сверяем (если фокус был не в нём,
+            # Ctrl+C вернёт прежнее содержимое буфера)
+            ScreenAnalyzer.press_key("ctrl+c")
+            time.sleep(max(cfg.SEND_KEY_DELAY, 0.2))
+            typed_back = ScreenAnalyzer.get_clipboard_text().strip()
+            dbg_read("_save_file_via_dialog: в поле имени %r (ожидалось %r)",
+                     typed_back, target)
+            if typed_back != target:
+                log_failure(
+                    logger, "ViberWindow._save_file_via_dialog", "save_path_not_set",
+                    "полный путь %r не вписался в поле имени окна сохранения "
+                    "(в поле оказалось %r) — файл сохранится в папку, выбранную "
+                    "самим окном", target, typed_back,
+                )
 
         baseline = self._snapshot_folder()        # папка ДО Enter
         ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter = сохранить
@@ -1663,18 +1768,45 @@ class ViberWindow:
 
         В течение SAVE_CONFIRM_WAIT секунд проверяем, не появилось ли окно
         подтверждения (по заголовку из SAVE_CONFIRM_TITLES); если появилось —
-        нажимаем Влево (переключение на «Да») и Enter.
+        выводим его на передний план, нажимаем Влево (переключение на «Да»)
+        и Enter, после чего ждём закрытия окна: пока оно открыто, файл не
+        записан. Окно не закрылось — повторяем ещё раз (фокус мог вернуться
+        к кнопкам), затем фиксируем сбой в логе.
         """
         deadline = time.time() + cfg.SAVE_CONFIRM_WAIT
         while True:
-            for title in cfg.SAVE_CONFIRM_TITLES:
-                if pyautogui.getWindowsWithTitle(title):
-                    time.sleep(cfg.CLICK_SETTLE_DELAY)
+            window = None
+            title = ""
+            for candidate in cfg.SAVE_CONFIRM_TITLES:
+                windows = pyautogui.getWindowsWithTitle(candidate)
+                if windows:
+                    window = windows[0]
+                    title = candidate
+                    break
+            if window is not None:
+                dbg_read("_confirm_save_replace: окно подтверждения найдено (%s)", title)
+                self._activate_dialog(window)
+                for attempt in range(1, 4):
                     ScreenAnalyzer.press_key("left")       # Влево -> «Да»
                     time.sleep(cfg.SEND_KEY_DELAY)
                     ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter
-                    time.sleep(cfg.CLICK_SETTLE_DELAY)
-                    return
+                    # окно обязано закрыться — иначе файл не записан
+                    gone_by = time.monotonic() + 1.5
+                    while time.monotonic() < gone_by:
+                        if not pyautogui.getWindowsWithTitle(title):
+                            dbg_read("_confirm_save_replace: окно закрылось "
+                                     "(попытка %d)", attempt)
+                            return
+                        time.sleep(0.2)
+                    dbg_read("_confirm_save_replace: окно %r всё ещё открыто "
+                             "(попытка %d)", title, attempt)
+                    self._activate_dialog(window)
+                log_failure(
+                    logger, "ViberWindow._confirm_save_replace", "save_confirm_stuck",
+                    "окно подтверждения %r не закрывается после 3 нажатий "
+                    "Влево+Enter — файл, вероятно, не записан", title,
+                )
+                return
             if time.time() >= deadline:
                 return  # окна подтверждения не было — файл уникален
             time.sleep(0.2)
@@ -1692,6 +1824,11 @@ class ViberWindow:
         относительно baseline (снимок папки ДО нажатия Enter): появился
         новый либо перезаписан старый — это и есть сохранённый файл, даже
         если имя из диалога немного не совпало.
+
+        Если за это время в SAVE_FOLDER ничего не появилось, файл ищется по
+        имени в папках SAVE_FALLBACK_FOLDERS (окно сохранения Windows помнит
+        свою папку и могло сохранить не туда) — находка фиксируется в логе
+        как внештатная ситуация.
 
         Args:
             file_name: имя из окна сохранения (может быть без расширения).
@@ -1734,11 +1871,83 @@ class ViberWindow:
                 break
             time.sleep(0.2)
 
+        found = self._find_saved_elsewhere(wanted)
+        if found:
+            return found
+
         log_failure(
             logger, "ViberWindow._resolve_saved_file", "saved_file_missing",
-            "сохранённый файл не найден в %s за %.0f с (имя из диалога: %r)",
+            "сохранённый файл не найден в %s за %.0f с (имя из диалога: %r); "
+            "файлов в папке: %d, самые свежие: [%s]; изменений относительно "
+            "снимка: %d; открытые окна сохранения: %s",
             folder, cfg.SAVE_RESOLVE_WAIT, file_name,
+            *self._folder_digest(folder, baseline),
+            self._save_window_titles(),
         )
+        return ""
+
+    @staticmethod
+    def _folder_digest(folder: Path,
+                       baseline: dict[str, float]) -> Tuple[int, str, int]:
+        """Диагностика папки для строки лога о неудачном сохранении.
+
+        Returns:
+            (число файлов, «самые свежие: имя (время), …», сколько файлов
+            изменилось относительно baseline).
+        """
+        try:
+            files = [p for p in folder.iterdir() if p.is_file()]
+        except OSError as exc:  # noqa: BLE001 - папку могли удалить/закрыть
+            return 0, f"папка не читается: {exc}", 0
+        newest = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:5]
+        listing = ", ".join(
+            f"{p.name} ({datetime.fromtimestamp(p.stat().st_mtime):%H:%M:%S})"
+            for p in newest
+        ) or "пуста"
+        changed = sum(1 for p in files
+                      if baseline.get(p.name, -1.0) != p.stat().st_mtime)
+        return len(files), listing, changed
+
+    @staticmethod
+    def _find_saved_elsewhere(wanted: str) -> str:
+        """Найти только что сохранённый файл в других типовых папках.
+
+        Окно сохранения Windows помнит свою последнюю папку и сохраняет файл
+        не в SAVE_FOLDER — тогда в SAVE_FOLDER ничего не появляется. Ищем по
+        имени из диалога в SAVE_FALLBACK_FOLDERS, но только свежий файл
+        (не старше SAVE_RESOLVE_WAIT + 60 с), чтобы не выдать старую копию.
+
+        Returns:
+            Путь к найденному файлу либо "".
+        """
+        if not wanted:
+            return ""
+        now = time.time()
+        max_age = cfg.SAVE_RESOLVE_WAIT + 60.0
+        for folder in cfg.SAVE_FALLBACK_FOLDERS:
+            if not folder.is_dir():
+                continue
+            try:
+                candidates = [p for p in folder.iterdir() if p.is_file()]
+            except OSError:  # noqa: BLE001 - папка недоступна
+                continue
+            for path in candidates:
+                try:
+                    if path.name.lower() != wanted and path.stem.lower() != wanted:
+                        continue
+                    age = now - path.stat().st_mtime
+                except OSError:  # noqa: BLE001 - файл исчез/заблокирован
+                    continue
+                if age > max_age:
+                    continue
+                log_failure(
+                    logger, "ViberWindow._resolve_saved_file", "saved_outside_folder",
+                    "файл сохранён не в %s, а в %s: %s (имя из диалога %r, "
+                    "возраст %.0f с) — окно сохранения Windows использовало "
+                    "свою папку",
+                    cfg.SAVE_FOLDER, folder, path, wanted, age,
+                )
+                return str(path)
         return ""
 
     @retry_forever
