@@ -39,7 +39,7 @@ import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, NamedTuple, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Sequence, Tuple
 
 import pyautogui
 import pytesseract
@@ -940,7 +940,7 @@ class ViberWindow:
 
         Чтение идёт снизу вверх (от новых к старым) и останавливается на
         первой встреченной границе, чтобы не читать обработанное ранее:
-            * `since` — распознано время не новее since;
+            * `since` — распознано время не новее since; (пока не используется)
             * текст совпал с known_texts (сообщение уже читалось ранее);
             * встретилось моё сообщение (оно включается в результат, чтение
               старше — прекращается);
@@ -997,7 +997,7 @@ class ViberWindow:
 
         num = 0     # количество прочитанных сообщений
         for page in range(cfg.MESSAGES_MAX_PAGES):
-            dbg_read("Страница -----------------------------------")
+            dbg_read("Страница %d -----------------------------------", page)
             segments, signature = self._scan_message_segments()
             dbg_read("сегментов: %d", len(segments))
             dbg_read("get_messages: страница %d, сегментов %d", page, len(segments))
@@ -1017,7 +1017,7 @@ class ViberWindow:
                 dbg_read("сегмент y=%d..%d, scan_x=%d, mine=%s",
                          seg.top, seg.bottom, seg.scan_x, seg.is_mine)
 
-                msg_time = self._read_message_time(seg)
+                msg_time = None     #пока отключаю, лишние чтения экрана self._read_message_time(seg)
                 # Время не распознано -> считаем, что сообщение ещё в нужном
                 # интервале (см. план). Распознано и не новее since -> хватит.
                 if since is not None and msg_time is not None and msg_time <= since:
@@ -1554,6 +1554,12 @@ class ViberWindow:
             return "", False
 
         menu_xmin, menu_ymax, menu_width, item_height, item_text = found
+        # «Загрузить»: имя файла неизвестно — результат ищем по изменению
+        # папок относительно снимка, сделанного ДО клика
+        baseline = None
+        if cfg.MESSAGE_DOWNLOAD_TEXT.lower() in item_text.lower():
+            baseline = self._snapshot_folders(
+                self._download_folders(), cfg.DOWNLOAD_SCAN_MAX_DEPTH)
         clicked_at = time.time()  # момент нажатия пункта (нужен для «Загрузить»)
         ScreenAnalyzer.click_in_place(menu_xmin + menu_width // 2,
                                       menu_ymax - item_height // 2)
@@ -1564,9 +1570,9 @@ class ViberWindow:
             dbg_read("_copy_message_text() -> «Сохранить как», путь %r", path)
             return path, True
 
-        # «Загрузить» -> файл появится в папке загрузок без окна сохранения
+        # «Загрузить» -> файл появится в папке загрузок Viber без окна сохранения
         if cfg.MESSAGE_DOWNLOAD_TEXT.lower() in item_text.lower():
-            path = self._find_downloaded_file(clicked_at)
+            path = self._find_downloaded_file(clicked_at, baseline)
             dbg_read("_copy_message_text() -> «Загрузить», путь %r", path)
             return path, True
 
@@ -1694,7 +1700,7 @@ class ViberWindow:
             3) вписываем в поле имени ПОЛНЫЙ путь SAVE_FOLDER/<имя>: папка
                окна сохранения неизвестна и может не совпадать с SAVE_FOLDER,
                а файл обязан попасть именно в SAVE_FOLDER;
-            4) делаем снимок папки (см. _snapshot_folder) — по нему потом
+            4) делаем снимок папки (см. _snapshot_folders) — по нему потом
                найдём именно появившийся/перезаписанный файл;
             5) программно нажимаем Enter (сохранить);
             6) если файл с таким именем уже есть — подтверждаем замену
@@ -1745,22 +1751,67 @@ class ViberWindow:
                     "самим окном", target, typed_back,
                 )
 
-        baseline = self._snapshot_folder()        # папка ДО Enter
+        baseline = self._snapshot_folders([cfg.SAVE_FOLDER])  # папка ДО Enter
         ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter = сохранить
         self._confirm_save_replace()              # вдруг файл уже существует
         return self._resolve_saved_file(file_name, baseline)
 
     @staticmethod
-    def _snapshot_folder() -> dict[str, float]:
-        """Снимок SAVE_FOLDER до сохранения: имя файла -> mtime.
+    def _snapshot_folders(folders: Sequence[Path],
+                          max_depth: int = 0) -> Dict[str, float]:
+        """Снимок папок до операции: путь файла -> mtime.
 
-        Файл, появившийся после снимка либо с изменившимся mtime
-        (перезапись старого), — это и есть результат сохранения.
+        Общий случай для «Сохранить как» (имя файла известно, одна папка)
+        и «Загрузить» (имя неизвестно, несколько папок с подпапками):
+        результат определяется по изменению относительно снимка — файл,
+        которого не было либо у которого изменился mtime (перезапись
+        старого), и есть результат операции.
+
+        Args:
+            folders: папки для снимка (несуществующие дают пустой вклад).
+            max_depth: глубина подпапок (0 — только файлы корня папки).
+
+        Returns:
+            {путь файла (str): mtime на момент снимка}.
         """
-        folder = cfg.SAVE_FOLDER
+        snapshot: Dict[str, float] = {}
+        for folder in folders:
+            for path in ViberWindow._scan_folder_files(folder, max_depth):
+                try:
+                    snapshot[str(path)] = path.stat().st_mtime
+                except OSError:  # noqa: BLE001 - файл исчел при снимке
+                    continue
+        return snapshot
+
+    @staticmethod
+    def _download_folders() -> List[Path]:
+        """Папки, в которых ищется файл, скачанный пунктом «Загрузить»."""
+        return [cfg.DOWNLOAD_FOLDER, *cfg.DOWNLOAD_FALLBACK_FOLDERS]
+
+    @staticmethod
+    def _scan_folder_files(folder: Path, max_depth: int) -> List[Path]:
+        """Файлы в папке, включая подпапки (глубина max_depth, 0 — только корень).
+
+        Ошибки чтения отдельных записей не прерывают обход: папка могла
+        закрыться/удалиться во время сканирования.
+        """
         if not folder.is_dir():
-            return {}
-        return {p.name: p.stat().st_mtime for p in folder.iterdir() if p.is_file()}
+            return []
+        try:
+            entries = list(folder.iterdir())
+        except OSError:  # noqa: BLE001 - папка недоступна
+            return []
+        files: List[Path] = []
+        for entry in entries:
+            try:
+                if entry.is_file():
+                    files.append(entry)
+                elif entry.is_dir() and max_depth > 0:
+                    files.extend(ViberWindow._scan_folder_files(
+                        entry, max_depth - 1))
+            except OSError:  # noqa: BLE001 - запись исчезла при обходе
+                continue
+        return files
 
     @retry_forever
     def _confirm_save_replace(self) -> None:
@@ -1832,7 +1883,7 @@ class ViberWindow:
 
         Args:
             file_name: имя из окна сохранения (может быть без расширения).
-            baseline: снимок папки до Enter (см. _snapshot_folder).
+            baseline: снимок папки до Enter (см. _snapshot_folders).
 
         Returns:
             Путь к СУЩЕСТВУЮЩЕМУ файлу либо "". Фантомный путь («файла ещё
@@ -1856,7 +1907,7 @@ class ViberWindow:
             for path in folder.iterdir():
                 if not path.is_file():
                     continue
-                if baseline.get(path.name, -1.0) == path.stat().st_mtime:
+                if baseline.get(str(path), -1.0) == path.stat().st_mtime:
                     continue  # файл не менялся — не тот, что сохраняли
                 changed.append(path)
                 if wanted and (path.name.lower() == wanted
@@ -1905,7 +1956,7 @@ class ViberWindow:
             for p in newest
         ) or "пуста"
         changed = sum(1 for p in files
-                      if baseline.get(p.name, -1.0) != p.stat().st_mtime)
+                      if baseline.get(str(p), -1.0) != p.stat().st_mtime)
         return len(files), listing, changed
 
     @staticmethod
@@ -1951,13 +2002,26 @@ class ViberWindow:
         return ""
 
     @retry_forever
-    def _find_downloaded_file(self, clicked_at: float) -> str:
-        """Найти файл, скачанный пунктом «Загрузить», в папке SAVE_FOLDER.
+    def _find_downloaded_file(self, clicked_at: float,
+                              baseline: Dict[str, float] | None = None) -> str:
+        """Найти файл, скачанный пунктом «Загрузить», в папках загрузок.
 
-        Клик по пункту уже сделан (`clicked_at` — момент клика): ждём
-        DOWNLOAD_WAIT секунд, закрываем остатки меню (Esc) и ищем в папке
-        файлы, изменённые не раньше клика (допуск DOWNLOAD_MTIME_TOLERANCE
-        на округление времени в файловой системе) — из них берём самый свежий.
+        Viber складывает файлы пункта «Загрузить» в DOWNLOAD_FOLDER (папка
+        из настроек Viber), а не в SAVE_FOLDER, и имя файла неизвестно —
+        поэтому файл отбирается по свежести:
+            * mtime >= момент клика - DOWNLOAD_MTIME_TOLERANCE (допуск на
+              округление времени в файловой системе);
+            * либо файл появился/изменился относительно снимка папок ДО
+              клика (снимок папок, см. _snapshot_folders).
+
+        Проверяются DOWNLOAD_FOLDER и DOWNLOAD_FALLBACK_FOLDERS, включая
+        подпапки (до DOWNLOAD_SCAN_MAX_DEPTH уровней). Из отобранных
+        берётся самый свежий.
+
+        Args:
+            clicked_at: момент клика по пункту меню (time.time()).
+            baseline: снимок папок загрузок до клика; None — отбор только
+                по времени клика.
 
         Returns:
             Путь к новому файлу или "", если файла нет.
@@ -1965,26 +2029,54 @@ class ViberWindow:
         time.sleep(cfg.DOWNLOAD_WAIT)
         ScreenAnalyzer.press_key("esc")  # закрыть меню, если пункт не совпал
 
-        folder = cfg.SAVE_FOLDER
-        if not folder.is_dir():
+        min_mtime = clicked_at - cfg.DOWNLOAD_MTIME_TOLERANCE
+        folders = self._download_folders()
+        existing = [f for f in folders if f.is_dir()]
+        if not existing:
             log_failure(logger, "ViberWindow._find_downloaded_file",
                         "download_folder_missing",
-                        "папка загрузок не найдена: %s", folder)
+                        "папки загрузок не найдены: %s",
+                        ", ".join(str(f) for f in folders))
             return ""
-        fresh = [p for p in folder.iterdir()
-                 if p.is_file()
-                 and p.stat().st_mtime >= clicked_at - cfg.DOWNLOAD_MTIME_TOLERANCE]
+
+        fresh: List[Tuple[float, Path]] = []  # (mtime, путь) — кандидаты
+        total = 0
+        for folder in existing:
+            for path in self._scan_folder_files(folder,
+                                                cfg.DOWNLOAD_SCAN_MAX_DEPTH):
+                total += 1
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:  # noqa: BLE001 - файл исчез/заблокирован
+                    continue
+                by_time = mtime >= min_mtime
+                by_snap = (baseline is not None
+                           and baseline.get(str(path), -1.0) != mtime)
+                if by_time or by_snap:
+                    fresh.append((mtime, path))
+
         if not fresh:
             log_failure(
-                logger, "ViberWindow._find_downloaded_file", "file_not_downloaded",
-                "после «Загрузить» не появился новый файл в %s за %.0f с "
-                "(допуск mtime %.1f с, файлов в папке: %d)",
-                folder, cfg.DOWNLOAD_WAIT, cfg.DOWNLOAD_MTIME_TOLERANCE,
-                sum(1 for p in folder.iterdir() if p.is_file()),
+                logger, "ViberWindow._find_downloaded_file",
+                "file_not_downloaded",
+                "после «Загрузить» не появился новый файл (папки: %s, "
+                "допуск mtime %.1f с, проверено файлов: %d, снимок до клика: %s)",
+                ", ".join(str(f) for f in existing),
+                cfg.DOWNLOAD_MTIME_TOLERANCE, total,
+                "есть" if baseline is not None else "нет",
             )
             return ""
-        result = str(max(fresh, key=lambda p: p.stat().st_mtime))
-        return result
+        path = max(fresh, key=lambda item: item[0])[1]
+        if cfg.DOWNLOAD_FOLDER not in path.parents:
+            # файл нашли не в основной папке загрузок — повод присмотреться
+            log_failure(
+                logger, "ViberWindow._find_downloaded_file",
+                "download_outside_folder",
+                "файл «Загрузить» найден не в %s, а в %s (папка из настроек "
+                "Viber, вероятно, изменена) — стоит обновить DOWNLOAD_FOLDER",
+                cfg.DOWNLOAD_FOLDER, path,
+            )
+        return str(path)
 
     # ------------------------------------------------------------------
     # 6. Отправка сообщения
@@ -2144,7 +2236,14 @@ if __name__ == "__main__":
         time.sleep(5)   #за это время нужно открыть меню нижнего сообщения собеседника на первой букве
         x,y,w,h = viber._absolute_zone((374,310,178,261))
         text = ScreenAnalyzer.get_text_in_region(x, y, w, h)
-        print(f"Текст в зоне: \n{text}")
+        print(f"Текст в зоне: \n{text}") 
+
+    if TEST == 0.2:
+        time.sleep(1)  
+        viber = ViberWindow()
+        x,y = ScreenAnalyzer.get_mouse_pos()
+        r = viber._find_button_copy(x,y,False)
+        print(r)
 
     if TEST == 1:   #тест сканирования списка чатов и получения их имён
         logger.info("Тестирование ViberWindow...")

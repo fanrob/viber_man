@@ -638,6 +638,13 @@ class ScreenAnalyzer:
         text = pytesseract.image_to_string(image, lang=LANG)
         return text.strip()
 
+    
+    @staticmethod
+    @retry_forever
+    def get_mouse_pos() -> Tuple[int,int]:
+        x,y = pyautogui.position()
+        return (x,y)
+
     def main(self) -> None:
         print(f"Запуск. Интервал {INTERVAL} с, вывод в {OUTPUT_FILE}")
         while True:
