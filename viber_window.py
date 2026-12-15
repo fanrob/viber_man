@@ -1692,12 +1692,12 @@ class ViberWindow:
         """Сохранить файл через окно Windows, вызванное пунктом «Сохранить как».
 
         Алгоритм:
-            0) создаём SAVE_FOLDER (если её нет — окно сохранения не найдёт
+            0) создаём SAVE_FOLDER (если её нет — окно сохранения не найдёт     -> выключаю, папка 100% будет
                путь) и закрываем забытые окна прошлой попытки;
             1) ждём появления окна сохранения (константа SAVE_DIALOG_WAIT);
             2) копируем из выделенного в нём поля имени файла его содержимое
-               (Ctrl+C) — это и есть имя сохраняемого файла;
-            3) вписываем в поле имени ПОЛНЫЙ путь SAVE_FOLDER/<имя>: папка
+               (Ctrl+C) — это и есть имя сохраняемого файла без расширения;
+            3) вписываем в поле имени ПОЛНЫЙ путь SAVE_FOLDER/<имя>: папка      -> выключаю, среда будет подготовлена, папка сохранение установлена заранее
                окна сохранения неизвестна и может не совпадать с SAVE_FOLDER,
                а файл обязан попасть именно в SAVE_FOLDER;
             4) делаем снимок папки (см. _snapshot_folders) — по нему потом
@@ -1711,45 +1711,49 @@ class ViberWindow:
             Путь к сохранённому файлу или "", если определить его не удалось.
         """
         folder = cfg.SAVE_FOLDER
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            log_failure(logger, "ViberWindow._save_file_via_dialog",
-                        "save_folder_create_failed",
-                        "не удалось создать папку сохранения %s: %s",
-                        folder, exc, exc=exc)
+        # try:
+        #     folder.mkdir(parents=True, exist_ok=True)
+        # except OSError as exc:
+        #     log_failure(logger, "ViberWindow._save_file_via_dialog",
+        #                 "save_folder_create_failed",
+        #                 "не удалось создать папку сохранения %s: %s",
+        #                 folder, exc, exc=exc)
 
-        self._close_save_windows()              # остатки прошлой попытки
+        # self._close_save_windows()              # остатки прошлой попытки
+        
         time.sleep(cfg.SAVE_DIALOG_WAIT)          # ждём, пока окно появится
         ScreenAnalyzer.press_key("ctrl+c")        # имя файла (поле выделено)
         time.sleep(cfg.SEND_KEY_DELAY)
         file_name = ScreenAnalyzer.get_clipboard_text().strip()  # "" — не скопировалось
+        if (file_name == ""):
+            log_failure("Имя файла для сохранения на скопировалось!", 
+                        "_save_file_via_dialog", "name_not_copied")
         dbg_read("_save_file_via_dialog: имя из окна сохранения %r (папка %s)",
                  file_name, folder)
 
-        if file_name:
-            # поле имени всё ещё в фокусе (именно из него копировали) —
-            # заменяем содержимое на полный путь, чтобы файл попал в SAVE_FOLDER
-            target = str(folder / file_name)
-            ScreenAnalyzer.press_key("ctrl+a")
-            time.sleep(cfg.SEND_KEY_DELAY)
-            ScreenAnalyzer.type_text_clipboard(target)
-            time.sleep(cfg.SEND_KEY_DELAY)
-            # проверяем, что путь действительно лёг в поле имени: копируем
-            # содержимое поля обратно и сверяем (если фокус был не в нём,
-            # Ctrl+C вернёт прежнее содержимое буфера)
-            ScreenAnalyzer.press_key("ctrl+c")
-            time.sleep(max(cfg.SEND_KEY_DELAY, 0.2))
-            typed_back = ScreenAnalyzer.get_clipboard_text().strip()
-            dbg_read("_save_file_via_dialog: в поле имени %r (ожидалось %r)",
-                     typed_back, target)
-            if typed_back != target:
-                log_failure(
-                    logger, "ViberWindow._save_file_via_dialog", "save_path_not_set",
-                    "полный путь %r не вписался в поле имени окна сохранения "
-                    "(в поле оказалось %r) — файл сохранится в папку, выбранную "
-                    "самим окном", target, typed_back,
-                )
+        # if file_name:
+        #     # поле имени всё ещё в фокусе (именно из него копировали) —
+        #     # заменяем содержимое на полный путь, чтобы файл попал в SAVE_FOLDER
+        #     target = str(folder / file_name)
+        #     ScreenAnalyzer.press_key("ctrl+a")
+        #     time.sleep(cfg.SEND_KEY_DELAY)
+        #     ScreenAnalyzer.type_text_clipboard(target)
+        #     time.sleep(cfg.SEND_KEY_DELAY)
+        #     # проверяем, что путь действительно лёг в поле имени: копируем
+        #     # содержимое поля обратно и сверяем (если фокус был не в нём,
+        #     # Ctrl+C вернёт прежнее содержимое буфера)
+        #     ScreenAnalyzer.press_key("ctrl+c")
+        #     time.sleep(max(cfg.SEND_KEY_DELAY, 0.2))
+        #     typed_back = ScreenAnalyzer.get_clipboard_text().strip()
+        #     dbg_read("_save_file_via_dialog: в поле имени %r (ожидалось %r)",
+        #              typed_back, target)
+        #     if typed_back != target:
+        #         log_failure(
+        #             logger, "ViberWindow._save_file_via_dialog", "save_path_not_set",
+        #             "полный путь %r не вписался в поле имени окна сохранения "
+        #             "(в поле оказалось %r) — файл сохранится в папку, выбранную "
+        #             "самим окном", target, typed_back,
+        #         )
 
         baseline = self._snapshot_folders([cfg.SAVE_FOLDER])  # папка ДО Enter
         ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter = сохранить
@@ -1893,6 +1897,8 @@ class ViberWindow:
         """
         folder = cfg.SAVE_FOLDER
         if not folder.is_dir():
+            dbg_read("_resolve_saved_file: папка сохранения не найдена: %s "
+                     "(имя из диалога: %r)", folder, file_name)
             log_failure(logger, "ViberWindow._resolve_saved_file",
                         "save_folder_missing",
                         "папка сохранения не найдена: %s (имя из диалога: %r)",
@@ -1900,13 +1906,30 @@ class ViberWindow:
             return ""
 
         wanted = file_name.strip().lower()
+        # Контекст входа: что ждём, откуда стартуем, сколько ждать.
+        # В baseline — снимок папки ДО Enter (см. _snapshot_folders).
+        base_newest = sorted(baseline.items(), key=lambda kv: kv[1],
+                             reverse=True)[:3]
+        dbg_read("_resolve_saved_file: старт — имя из диалога: %r "
+                 "(wanted: %r), папка: %s, файлов в baseline: %d "
+                 "(самые свежие до Enter: [%s]), таймаут: %.0f с",
+                 file_name, wanted, folder, len(baseline),
+                 ", ".join(f"{Path(k).name} ({datetime.fromtimestamp(v):%H:%M:%S})"
+                           for k, v in base_newest) or "пуста",
+                 cfg.SAVE_RESOLVE_WAIT)
+
         deadline = time.monotonic() + cfg.SAVE_RESOLVE_WAIT
+        seen_names: set = set()       # уже отмеченные изменившиеся файлы
+        next_progress = 0.0           # момент следующего «тихого» скана
+        first_scan = True
         while True:
             matches: List[Path] = []  # изменившиеся и совпавшие с именем
             changed: List[Path] = []  # все изменившиеся после baseline
+            total = 0                 # файлов в папке сейчас
             for path in folder.iterdir():
                 if not path.is_file():
                     continue
+                total += 1
                 if baseline.get(str(path), -1.0) == path.stat().st_mtime:
                     continue  # файл не менялся — не тот, что сохраняли
                 changed.append(path)
@@ -1914,17 +1937,47 @@ class ViberWindow:
                                or path.stem.lower() == wanted):
                     matches.append(path)
 
+            # Логируем: первый скан всегда, далее — при появлении каждого
+            # нового изменившегося файла и в остальное раз в 2 с
+            # (иначе 75 строк за таймаут засорят лог).
+            new_names = {p.name for p in changed} - seen_names
+            if first_scan or new_names or time.monotonic() >= next_progress:
+                dbg_read("_resolve_saved_file: скан — файлов в папке: %d, "
+                         "изменений относительно baseline: %d, совпадений "
+                         "с именем: %d%s",
+                         total, len(changed), len(matches),
+                         f"; новые: {sorted(new_names)}" if new_names else "")
+                seen_names.update(p.name for p in changed)
+                next_progress = time.monotonic() + 2.0
+                first_scan = False
+
             pool = matches or changed
             if pool:
                 # при нескольких — самый свежий (только что записанный)
-                return str(max(pool, key=lambda p: p.stat().st_mtime))
+                best = max(pool, key=lambda p: p.stat().st_mtime)
+                dbg_read("_resolve_saved_file: найден — %s (mtime %s, "
+                         "источник: %s, совпадений с именем: %d, "
+                         "изменений всего: %d)",
+                         best, datetime.fromtimestamp(best.stat().st_mtime),
+                         "имя из диалога" if matches else "свежий изменённый",
+                         len(matches), len(changed))
+                return str(best)
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.2)
 
+        dbg_read("_resolve_saved_file: таймаут %.0f с — в %s новых файлов нет "
+                 "(имя из диалога: %r, wanted: %r); ищем по имени в "
+                 "SAVE_FALLBACK_FOLDERS",
+                 cfg.SAVE_RESOLVE_WAIT, folder, file_name, wanted)
         found = self._find_saved_elsewhere(wanted)
         if found:
+            dbg_read("_resolve_saved_file: найден вне папки сохранения: %s",
+                     found)
             return found
+        dbg_read("_resolve_saved_file: не найден ни в %s, ни в "
+                 "fallback-папках (имя из диалога: %r)",
+                 folder, file_name)
 
         log_failure(
             logger, "ViberWindow._resolve_saved_file", "saved_file_missing",
