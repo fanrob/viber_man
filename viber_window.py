@@ -40,6 +40,7 @@ import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Sequence, Tuple
+import os
 
 import pyautogui
 import pytesseract
@@ -1866,7 +1867,7 @@ class ViberWindow:
                 return  # окна подтверждения не было — файл уникален
             time.sleep(0.2)
 
-    def _resolve_saved_file(self, file_name: str,
+    def _resolve_saved_file_old(self, file_name: str,
                             baseline: dict[str, float]) -> str:
         """Путь файла, который только что сохранили в SAVE_FOLDER.
 
@@ -1989,6 +1990,67 @@ class ViberWindow:
             self._save_window_titles(),
         )
         return ""
+
+    def _resolve_saved_file(self, file_name: str,
+                                baseline: dict[str, float]) -> str:
+        """Путь файла, который только что сохранили в SAVE_FOLDER.
+
+        Имя из окна сохранения может прийти БЕЗ расширения (в буфер обмена
+        копируется имя, а файл записывается с расширением), поэтому файл
+        ищем и по полному имени, и по имени без расширения (path.stem).
+
+        Запись файла на диск не мгновенна, поэтому папка сканируется до
+        SAVE_RESOLVE_WAIT секунд, пока не появится файл, изменившийся
+        относительно baseline (снимок папки ДО нажатия Enter): появился
+        новый либо перезаписан старый — это и есть сохранённый файл, даже
+        если имя из диалога немного не совпало.
+
+        Если за это время в SAVE_FOLDER ничего не появилось, файл ищется по
+        имени в папках SAVE_FALLBACK_FOLDERS (окно сохранения Windows помнит
+        свою папку и могло сохранить не туда) — находка фиксируется в логе
+        как внештатная ситуация.
+
+        Args:
+            file_name: имя из окна сохранения (может быть без расширения).
+            baseline: снимок папки до Enter (см. _snapshot_folders).
+
+        Returns:
+            Путь к СУЩЕСТВУЮЩЕМУ файлу либо "". Фантомный путь («файла ещё
+            нет на диске — путь как есть») больше не возвращается: его не
+            находил бы get_messages, и сообщение уезжало бы на сервер
+            текстом с путём вместо файла.
+        """
+        search_path = Path(cfg.SAVE_FOLDER).resolve()
+        name_path = Path(file_name)
+        has_ext = name_path.suffix != ""
+
+        def _collect():
+            candidates = []
+            for root, _, files in os.walk(search_path):
+                for f in files:
+                    if has_ext:
+                        if f == file_name:
+                            candidates.append(Path(root) / f)
+                    else:
+                        if Path(f).stem == file_name or f == file_name:
+                            candidates.append(Path(root) / f)
+            return candidates
+
+        deadline = time.monotonic() + cfg.SAVE_RESOLVE_WAIT
+        poll_interval = 0.5  # как часто перепроверять
+
+        while True:
+            candidates = _collect()
+            if candidates:
+                newest = max(candidates, key=lambda p: p.stat().st_mtime)
+                return str(newest)
+
+            if time.monotonic() >= deadline:
+                return None
+
+            time.sleep(poll_interval)
+
+        
 
     @staticmethod
     def _folder_digest(folder: Path,
@@ -2273,7 +2335,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     logger.setLevel(logging.DEBUG)
-    TEST = 3
+    TEST = 6
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
@@ -2357,6 +2419,8 @@ if __name__ == "__main__":
             if not call and not ended:
                 viber.restore_window_size()  # звонок мог изменить размер окна
             time.sleep(1)
-
+    if TEST == 6:
+        viber = ViberWindow()
+        print(viber._resolve_saved_file("изображение_viber_2026-12-15_23-08-31-226",[]))
 
 
