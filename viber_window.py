@@ -116,15 +116,27 @@ def names_match(candidate: str, wanted: str,
     не всё имя), в том числе с ошибками: окно той же длины скользит по
     длинной строке и считаются несовпадающие символы.
 
+    Дополнительно считаются совпадением:
+      * совпадение первых cfg.CHAT_NAME_PREFIX_LEN символов — конец имени OCR
+        мог прочитать с ошибками, а ложное открытие исключает find_chat
+        (проверка по скопированному названию открытого чата);
+      * пустое имя кандидата — OCR ничего не распознал, строку всё равно
+        пробуем открыть (та же проверка в find_chat).
+
     Строки короче max_errors сравниваются только точно — иначе любое окно
     «подошло бы» и поиск ловил бы случайные чаты.
     """
     a = " ".join((candidate or "").lower().split())
     b = " ".join((wanted or "").lower().split())
-    if not a or not b:
-        return False
+    if not a:
+        return True   # OCR не распознал имя — строку проверяем кликом
+    if not b:
+        return False  # искомое имя пустое — сопоставлять нечего
     if a == b:
         return True
+    if (len(a) >= cfg.CHAT_NAME_PREFIX_LEN and len(b) >= cfg.CHAT_NAME_PREFIX_LEN
+            and a[:cfg.CHAT_NAME_PREFIX_LEN] == b[:cfg.CHAT_NAME_PREFIX_LEN]):
+        return True   # совпали первые CHAT_NAME_PREFIX_LEN символов
     shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
     if len(shorter) <= max_errors:
         return False
@@ -770,7 +782,9 @@ class ViberWindow:
 
         Имена из OCR сверяются с искомым через names_match (полное или
         частичное совпадение с допуском CHAT_NAME_MAX_ERRORS ошибочных
-        символов). При совпадении кликаем по строке, копируем точное имя
+        символов, совпадение первых CHAT_NAME_PREFIX_LEN символов, а пустое
+        имя из OCR считается подходящим). При совпадении кликаем по строке,
+        копируем точное имя
         открытого чата (get_opened_chat_name) и убеждаемся, что это искомый
         чат — OCR в списке мог совпасть ошибочно; если не совпало —
         продолжаем перебор строк.
