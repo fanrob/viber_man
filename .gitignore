@@ -3,3 +3,5 @@ __pycache__/
 tokens.py
 errors/
 err1/
+log_bot.offset
+main_console.log
