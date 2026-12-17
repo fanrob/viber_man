@@ -700,7 +700,7 @@ class ViberWindow:
 
         #сдвинуть мышку вправо, чтобы не мешала сканированию списка чатов
         x, y, width, height = self._absolute_zone(cfg.CHAT_LIST_ZONE)
-        ScreenAnalyzer.move_mouse_to(x + width + 30, y + height // 2, duration=0.4)
+        ScreenAnalyzer.move_mouse_to(x + width + 130, y + height // 2, duration=0.4)
 
         # Найти верх первой полностью видимой строки по переходу от фонового
         # цвета (белый либо color2 — фон открытого чата) к аватару
@@ -811,11 +811,12 @@ class ViberWindow:
             True — чат найден и открыт; False — чат не найден (пишется в лог).
         """
         x, y, width, height = self._absolute_zone(cfg.CHAT_LIST_ZONE)
-        ScreenAnalyzer.move_mouse_to(x + width + 30, y + height // 2, duration=0.4) #сдвигаем мышку для корректной работы прокрутки
+        ScreenAnalyzer.move_mouse_to(x + width + 50, y + height // 2 - 10, duration=0.1) #сдвигаем мышку для корректной работы прокрутки
         self.scroll_chats_to_up()
         prev_signature = None
         pages = 0            # сколько страниц списка просмотрели
         end_of_list = False  # список кончился (страница перестала меняться)
+        seen_names: List[str] = []  # все распознанные названия чатов по страницам
         for _ in range(cfg.CHAT_SEARCH_MAX_PAGES):
             lines = self.get_chat_list()
             signature = tuple(line.name for line in lines)
@@ -825,14 +826,22 @@ class ViberWindow:
             pages += 1
             prev_signature = signature
 
+            for line in lines:
+                nm = (line.name or "").strip()
+                if nm and nm not in seen_names:
+                    seen_names.append(nm)
+
             if self.find_chat(name, lines=lines) is not None:
                 return True
 
             self.scroll_chats(cfg.SCROLL_DOWN, cfg.CHAT_SEARCH_SCROLL_AMOUNT)
         log_failure(logger, "ViberWindow.find_and_open_chat", "chat_not_found",
-                    "чат %r не найден: просмотрено страниц %d из %d (%s)",
+                    "чат %r не найден: просмотрено страниц %d из %d (%s); "
+                    "распознано названий чатов %d: %s",
                     name, pages, cfg.CHAT_SEARCH_MAX_PAGES,
-                    "конец списка" if end_of_list else "достигнут лимит страниц")
+                    "конец списка" if end_of_list else "достигнут лимит страниц",
+                    len(seen_names), ", ".join(repr(nm) for nm in seen_names) or "нет")
+        
         return False
 
     def send_text_to_chat(self, name: str, text: str) -> bool:
