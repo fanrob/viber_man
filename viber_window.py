@@ -810,6 +810,8 @@ class ViberWindow:
         Returns:
             True — чат найден и открыт; False — чат не найден (пишется в лог).
         """
+        x, y, width, height = self._absolute_zone(cfg.CHAT_LIST_ZONE)
+        ScreenAnalyzer.move_mouse_to(x + width + 30, y + height // 2, duration=0.4) #сдвигаем мышку для корректной работы прокрутки
         self.scroll_chats_to_up()
         prev_signature = None
         pages = 0            # сколько страниц списка просмотрели
