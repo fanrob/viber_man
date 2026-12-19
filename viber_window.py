@@ -1127,6 +1127,14 @@ class ViberWindow:
         группового чата (слева аватарки, белых пикселей в полосе 0..
         ANOTH_MESS_SCAN_X мало) берётся ANOTH_MESSGR_SCAN_X.
 
+        Допуск сравнения с фоном разный по высоте (см.
+        cfg.MESSAGES_TOLERANCE_ZONE_Y): ниже границы —
+        MESSAGES_SCAN_TOLERANCE (у кнопки «вниз до конца» фон чата
+        меняется), выше — 0 (иначе допуск «съедает» картинки и одно
+        сообщение режется на несколько отрезков). Отрезки, разделённые
+        шумом в MESSAGES_SEGMENT_MERGE_GAP пикселей и меньше, сливаются
+        в один пузырь (см. ocr_screen.merge_runs).
+
         Returns:
             (отрезки-пузыри, сигнатура страницы). Отрезки отсортированы снизу
             вверх; сигнатура нужна, чтобы понять, изменилась ли лента после
@@ -1162,6 +1170,22 @@ class ViberWindow:
 
         anoth_scan_x = self._anoth_scan_x(ax, ay, ah)
 
+        # Граница зон допуска в координатах экрана: строки выше неё (окно
+        # y < MESSAGES_TOLERANCE_ZONE_Y) сравниваются с фоном без допуска,
+        # ниже — с допуском MESSAGES_SCAN_TOLERANCE. Считается от текущего
+        # верха ленты ay: закреплённое сообщение могло сместить его вниз.
+        _, win_top, _, _ = self._window_rect()
+        tol_split = min(
+            max(win_top + cfg.CORRECTION_Y + cfg.MESSAGES_TOLERANCE_ZONE_Y - ay, 0),
+            ah,
+        )
+        dbg_read("_scan_message_segments: граница зон допуска — строка %d "
+                 "(допуск 0 выше, %d ниже, окно y=%d)",
+                 tol_split, cfg.MESSAGES_SCAN_TOLERANCE,
+                 cfg.MESSAGES_TOLERANCE_ZONE_Y)
+
+        backgrounds = (cfg.BACKGROUND_CHAT, cfg.CHAT_LINE_NEW)
+
         for offset, is_mine in ((anoth_scan_x, False), (cfg.MY_MESS_SCAN_X, True)):
             x = ax + offset
             colors = ScreenAnalyzer.get_pixels_colors_in_region(x, ay, 1, ah)
@@ -1169,9 +1193,22 @@ class ViberWindow:
 
             # Oтрезки непрерывных пикселей, отличных от фона чата
             #    (сам анализ ряда пикселей — в ocr_screen.find_foreign_color_runs)
-            runs = ScreenAnalyzer.find_foreign_color_runs(
-                colors, (cfg.BACKGROUND_CHAT, cfg.CHAT_LINE_NEW), cfg.MESSAGES_SCAN_TOLERANCE
-            )
+            runs: List[Tuple[int, int]] = []
+            if tol_split > 0:  # выше границы: без допуска, чтобы не резать картинки
+                runs.extend(
+                    ScreenAnalyzer.find_foreign_color_runs(
+                        colors[:tol_split], backgrounds, 0
+                    )
+                )
+            if tol_split < ah:  # ниже границы: там фон чата у кнопки «вниз» другой
+                runs.extend(
+                    (top + tol_split, bottom + tol_split)
+                    for top, bottom in ScreenAnalyzer.find_foreign_color_runs(
+                        colors[tol_split:], backgrounds, cfg.MESSAGES_SCAN_TOLERANCE
+                    )
+                )
+            # шум в 1..3 пикселя не должен резать один пузырь на части
+            runs = ScreenAnalyzer.merge_runs(runs, cfg.MESSAGES_SEGMENT_MERGE_GAP)
 
             for top, bottom in runs:
                 segments.append(
@@ -2360,7 +2397,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     logger.setLevel(logging.DEBUG)
-    TEST = 6
+    TEST = 3.1
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
@@ -2424,6 +2461,14 @@ if __name__ == "__main__":
         for msg in messages:
             print(f"{msg.time} {'(мое)' if msg.is_mine else '(чужое)'}: {msg.text}")
 
+    if TEST == 3.1:
+        viber = ViberWindow()
+        viber.activate()
+        k = viber._scan_message_segments()
+        for s in k[0]:
+            print(f"{s.top} - {s.bottom}, X: {s.scan_x}")
+        #print(k)
+        
     if TEST == 4:   #тест поиска нужного чата и отправка текста
         viber = ViberWindow()
         viber.activate()

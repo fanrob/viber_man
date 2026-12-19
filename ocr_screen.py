@@ -436,8 +436,8 @@ class ScreenAnalyzer:
             tolerance: допуск сравнения (см. color_matches).
 
         Участок прерывается на первом фоновом пикселе — даже одиночный шум
-        его разрывает. Если промежутки нужно схлопывать, используйте
-        find_color_groups с merge_gap.
+        его разрывает. Если промежутки нужно схлопывать, результат
+        передавайте в merge_runs (см. также find_color_groups с merge_gap).
         """
         return ScreenAnalyzer.find_runs(
             pixels,
@@ -446,6 +446,36 @@ class ScreenAnalyzer:
                 for background_color in background_colors
             ),
         )
+
+    @staticmethod
+    def merge_runs(
+        runs: Sequence[Tuple[int, int]],
+        max_gap: int,
+    ) -> List[Tuple[int, int]]:
+        """Слить отрезки, между которыми промежуток не больше max_gap пикселей.
+
+        Нужно, чтобы шум в 1..3 пикселя (сглаживание, граница картинки,
+        одиночный фоновый пиксель) не резал один пузырь на несколько
+        отрезков.
+
+        Args:
+            runs: отрезки (start, end), отсортированные по start по возрастанию
+                (как их отдаёт find_runs); end не включается.
+            max_gap: максимум пикселей «не нашего» между отрезками,
+                которые ещё сливаются (0 — ничего не сливается).
+
+        Returns:
+            Список отрезков того же формата, без пересечений и по возрастанию.
+        """
+        if max_gap <= 0 or not runs:
+            return list(runs)
+        merged: List[Tuple[int, int]] = [runs[0]]
+        for start, end in runs[1:]:
+            if start - merged[-1][1] <= max_gap:
+                merged[-1] = (merged[-1][0], end)
+            else:
+                merged.append((start, end))
+        return merged
 
     @staticmethod
     def find_color_groups(
@@ -476,14 +506,7 @@ class ScreenAnalyzer:
         groups = ScreenAnalyzer.find_color_runs(pixels, target_color, tolerance)
         if merge_gap <= 0:
             return groups
-
-        merged: List[Tuple[int, int]] = []
-        for start, end in groups:
-            if merged and start - merged[-1][1] <= merge_gap:
-                merged[-1] = (merged[-1][0], end)
-            else:
-                merged.append((start, end))
-        return merged
+        return ScreenAnalyzer.merge_runs(groups, merge_gap)
 
     @staticmethod
     def row_bounds(
