@@ -262,12 +262,16 @@ SAVE_FALLBACK_FOLDERS: tuple[Path, ...] = (
     Path(r"c:\Users\56\Documents\ViberDownloads"),
 )
 
-DOWNLOAD_WAIT = 5.0            # сколько ждать появления файла после «Загрузить», сек
-DOWNLOAD_MTIME_TOLERANCE = 2.0 # допуск на округление времени файла в файловой системе, сек
+DOWNLOAD_WAIT = 5.0            # сколько ждать начала загрузки после «Загрузить», сек
+DOWNLOAD_RESOLVE_WAIT = 20.0   # сколько сканировать папки после «Загрузить», пока не
+                               # появится файл, которого не было до клика, сек
+# ВАЖНО: по дате файла (mtime/ctime) свежесть НЕ определяется — Viber пишет
+# файлу дату из медиа (время версии файла автора), а не момент сохранения.
+# Единственный признак нового файла — он отсутствовал в снимке папок ДО клика
+# (см. ViberWindow._snapshot_folders / ViberWindow._find_downloaded_file).
 # Папка, куда Viber складывает файлы пункта «Загрузить» (без окна сохранения) —
 # НЕ SAVE_FOLDER: это папка из настроек Viber. Имя файла неизвестно, поэтому
-# файл ищется по свежести относительно клика и снимка папки до клика
-# (см. ViberWindow._find_downloaded_file).
+# файл ищется как ПОЯВИВШИЙСЯ относительно снимка папки до клика.
 DOWNLOAD_FOLDER: Path = Path(r"c:\Users\56\Documents\ViberDownloads\PublicAccountMedia")
 # папки проверяются, если в DOWNLOAD_FOLDER ничего не найдено
 DOWNLOAD_FALLBACK_FOLDERS: tuple[Path, ...] = (SAVE_FOLDER,)
