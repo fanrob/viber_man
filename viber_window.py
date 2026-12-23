@@ -35,6 +35,8 @@
 задержки — в viber_config.
 """
 
+import ctypes
+import ctypes.wintypes
 import re
 import time
 from datetime import date, datetime, timedelta
@@ -1750,7 +1752,7 @@ class ViberWindow:
 
     @staticmethod
     def _copy_click_point(seg: _MessageSegment) -> Tuple[int, int]:
-        """Экранные координаты основного правого клика по отрезку.
+        """Возвращает экранные координаты основного правого клика по отрезку.
 
         Точка держится ближе к центру отрезка, но внутри него (см.
         _copy_message_text и _save_sibling_photos: та же формула нужна, чтобы
@@ -1811,8 +1813,11 @@ class ViberWindow:
             for i in range(idx, -1, -1):
                 run = run + 1 if is_background(pixels[i]) else 0
                 if run >= 4:
-                    # фон занимает i..i+3, первый пиксель блока — i + 4
-                    x0_min = i + 4 if x0_min is None else min(x0_min, i + 4)
+                    # фон занимает i..i+3, первый пиксель блока — i + 4;
+                    # i — индекс внутри снимка зоны, поэтому в экранные
+                    # координаты переводится прибавлением left
+                    x0_min = left + i + 4 if x0_min is None else min(x0_min,
+                                                                     left + i + 4)
                     break
 
             # вправо от линии сканирования: 4 подряд фоновых -> край блока
@@ -1821,7 +1826,8 @@ class ViberWindow:
                 run = run + 1 if is_background(pixels[i]) else 0
                 if run >= 4:
                     # фон занимает i-3..i, последний пиксель блока — i - 4
-                    x1_max = i - 4 if x1_max is None else max(x1_max, i - 4)
+                    x1_max = left + i - 4 if x1_max is None else max(x1_max,
+                                                                     left + i - 4)
                     break
 
         if x0_min is None or x1_max is None or x1_max <= x0_min:
@@ -1900,13 +1906,12 @@ class ViberWindow:
                  x, y, item_text)
         return "", ""
 
-    def _save_sibling_photos(
+    def _probe_points(
         self,
         seg: _MessageSegment,
-        known_paths: Sequence[str] = (),
         skip_point: Tuple[int, int] | None = None,
-    ) -> Tuple[List[str], str]:
-        """Сохранить фото из всех ячеек блока сообщения (см. план многофото).
+    ) -> List[Tuple[int, int, int, int]]:
+        """Точки пробных кликов по ячейкам блока: список (row, col, x, y).
 
         Блок сообщения делится на 4 ячейки 2x2 — «будто там 4 фото» (сетка
         может быть 2x2, 1x4, 4x1 — ячейки всё равно считаются по 4; лишние
@@ -1916,7 +1921,70 @@ class ViberWindow:
         должна выйти за правый край зоны ленты).
 
         Ячейка, где фото уже сохранено основным кликом (skip_point), не
-        проверяется — это сэкономит одно окно сохранения.
+        включается — это экономит одно окно сохранения.
+
+        Args:
+            seg: отрезок-пузырь (координаты экрана).
+            skip_point: точка основного клика, чью ячейку пропускать
+                (None — все 4 ячейки).
+
+        Returns:
+            Список точек (row, col, x, y) в экранных координатах; пустой
+            список — границы блока определить не удалось.
+        """
+        box = self._message_block_box(seg)
+        if box is None:
+            return []
+        x0, y0, x1, y1 = box
+        width = x1 - x0 + 1
+        height = y1 - y0 + 1
+
+        # Правая граница пробного клика: меню ищется в колонке
+        # клик + MESSAGE_MENU_AN_OFFSET, а колонка обязана остаться внутри
+        # зоны ленты (см. _find_button_copy.find_rects) — иначе широкий блок
+        # у правого края зоны дал бы фото, которому меню «не видно».
+        zone_left, _, zone_w, _ = self._absolute_zone(cfg.FULL_MESSAGES_LIST_ZONE)
+        x_max = zone_left + zone_w - 1 - cfg.MESSAGE_MENU_AN_OFFSET
+
+        # ячейка основного клика (если фото уже сохранено там) — пропускаем
+        skip_cell: Tuple[int, int] | None = None
+        if skip_point is not None:
+            sx, sy = skip_point
+            col = 0 if sx < x0 + width // 2 else 1
+            row = 0 if sy < y0 + height // 2 else 1
+            skip_cell = (row, col)
+
+        points: List[Tuple[int, int, int, int]] = []
+        for row in (0, 1):
+            cell_y0 = y0 + row * height // 2
+            cell_y1 = y0 + (row + 1) * height // 2
+            for col in (0, 1):
+                if skip_cell == (row, col):
+                    dbg_read("_probe_points: ячейка (%d, %d) пропущена "
+                             "(фото сохранено основным кликом)", row, col)
+                    continue
+                cell_x0 = x0 + col * width // 2
+                cell_x1 = x0 + (col + 1) * width // 2
+                # центр ячейки со сдвигом влево: меню ищется правее клика
+                x = cell_x0 + (cell_x1 - cell_x0) // 2 - 8
+                y = (cell_y0 + cell_y1) // 2
+                upper = max(min(cell_x1 - 4, x_max), cell_x0 + 4)
+                x = min(max(x, cell_x0 + 4), upper)
+                y = min(max(y, cell_y0 + 4), cell_y1 - 4)
+                points.append((row, col, x, y))
+        return points
+
+    def _save_sibling_photos(
+        self,
+        seg: _MessageSegment,
+        known_paths: Sequence[str] = (),
+        skip_point: Tuple[int, int] | None = None,
+    ) -> Tuple[List[str], str]:
+        """Сохранить фото из всех ячеек блока сообщения (см. план многофото).
+
+        Точки кликов считает _probe_points (блок -> 4 ячейки 2x2). В каждую
+        ячейку сохраняется своё фото; ячейка, где фото уже сохранено
+        основным кликом (skip_point), не проверяется.
 
         Args:
             seg: отрезок-пузырь (координаты экрана).
@@ -1931,68 +1999,34 @@ class ViberWindow:
             оказалось фото (это не сбой). Непустая причина — сбой: группа
             не должна попасть в результат и будет прочитана повторно.
         """
-        box = self._message_block_box(seg)
-        if box is None:
+        points = self._probe_points(seg, skip_point)
+        if not points:
             return [], ""
-        x0, y0, x1, y1 = box
-        width = x1 - x0 + 1
-        height = y1 - y0 + 1
-
-        # Правая граница пробного клика: меню ищется в колонке
-        # клик + MESSAGE_MENU_AN_OFFSET, а колонка обязана остаться внутри
-        # зоны ленты (см. _find_button_copy.find_rects) — иначе широкий блок
-        # у правого края зоны дал бы фото, которое меню «не видно».
-        zone_left, _, zone_w, _ = self._absolute_zone(cfg.FULL_MESSAGES_LIST_ZONE)
-        x_max = zone_left + zone_w - 1 - cfg.MESSAGE_MENU_AN_OFFSET
-
-        # ячейка основного клика (если фото уже сохранено там) — пропускаем
-        skip_cell: Tuple[int, int] | None = None
-        if skip_point is not None:
-            sx, sy = skip_point
-            col = 0 if sx < x0 + width // 2 else 1
-            row = 0 if sy < y0 + height // 2 else 1
-            skip_cell = (row, col)
 
         paths: List[str] = list(known_paths)
         saved: List[str] = []
-        for row in (0, 1):
-            cell_y0 = y0 + row * height // 2
-            cell_y1 = y0 + (row + 1) * height // 2
-            for col in (0, 1):
-                if skip_cell == (row, col):
-                    dbg_read("_save_sibling_photos: ячейка (%d, %d) пропущена "
-                             "(фото сохранено основным кликом)", row, col)
-                    continue
-                cell_x0 = x0 + col * width // 2
-                cell_x1 = x0 + (col + 1) * width // 2
-                # центр ячейки со сдвигом влево: меню ищется правее клика
-                x = cell_x0 + (cell_x1 - cell_x0) // 2 - 8
-                y = (cell_y0 + cell_y1) // 2
-                upper = max(min(cell_x1 - 4, x_max), cell_x0 + 4)
-                x = min(max(x, cell_x0 + 4), upper)
-                y = min(max(y, cell_y0 + 4), cell_y1 - 4)
-
-                path, fail_reason = self._save_photo_at(x, y, seg.is_mine, paths)
-                if fail_reason:
-                    return [], fail_reason
-                if not path:
-                    continue
-                path, wait_reason = self._wait_for_saved_file(path)
-                if not path:
-                    return [], (f"ячейка ({row}, {col}) клик ({x}, {y}): "
-                                f"{wait_reason}")
-                if path in paths:
-                    dbg_read("_save_sibling_photos: ячейка (%d, %d) -> дубль %s",
-                             row, col, path)
-                    # фото уже сохранено (основным кликом либо в прошлый
-                    # раз) — путь всё равно отдаём вызывающему, чтобы тот
-                    # отличил «фото были и раньше» от «фото не нашлись»
-                    if path not in saved:
-                        saved.append(path)
-                    continue
-                paths.append(path)
-                saved.append(path)
-                dbg_read("_save_sibling_photos: ячейка (%d, %d) -> %s", row, col, path)
+        for row, col, x, y in points:
+            path, fail_reason = self._save_photo_at(x, y, seg.is_mine, paths)
+            if fail_reason:
+                return [], fail_reason
+            if not path:
+                continue
+            path, wait_reason = self._wait_for_saved_file(path)
+            if not path:
+                return [], (f"ячейка ({row}, {col}) клик ({x}, {y}): "
+                            f"{wait_reason}")
+            if path in paths:
+                dbg_read("_save_sibling_photos: ячейка (%d, %d) -> дубль %s",
+                         row, col, path)
+                # фото уже сохранено (основным кликом либо в прошлый
+                # раз) — путь всё равно отдаём вызывающему, чтобы тот
+                # отличил «фото были и раньше» от «фото не нашлись»
+                if path not in saved:
+                    saved.append(path)
+                continue
+            paths.append(path)
+            saved.append(path)
+            dbg_read("_save_sibling_photos: ячейка (%d, %d) -> %s", row, col, path)
         return saved, ""
 
     @staticmethod
@@ -2048,68 +2082,208 @@ class ViberWindow:
         return ", ".join(repr(t) for t in titles) if titles else "нет"
 
     @staticmethod
-    def _close_save_windows() -> None:
-        """Закрыть Esc забытые окна сохранения прошлой попытки.
+    def _dialog_controls(hwnd: int) -> List[Tuple[int, str, str,
+                                                  Tuple[int, int, int, int]]]:
+        """Дочерние контролы окна: список (hwnd, класс, текст, rect экрана).
 
-        Без этого окна накапливались бы: новое открывалось поверх старого,
-        Enter уходил не в то окно, и файл не записывался вовсе.
+        Читает текст сообщением WM_GETTEXT — работает из другого процесса
+        (окно сохранения принадлежит Viber). rect — экранные координаты
+        (GetWindowRect), по ним кликаются кнопки.
         """
-        for _ in range(3):
-            window = ViberWindow._save_window()
-            if window is None:
-                return
-            try:
-                title = window.title
-            except Exception:  # noqa: BLE001 - окно закрылось при чтении
-                return
-            dbg_read("_close_save_windows: закрываю забытое окно %r", title)
-            ScreenAnalyzer.press_key("esc")
-            time.sleep(cfg.CLICK_SETTLE_DELAY)
-            if not pyautogui.getWindowsWithTitle(title):
-                return
-        log_failure(logger, "ViberWindow._close_save_windows", "save_windows_stale",
-                    "окна сохранения не закрываются Esc: %s",
-                    ViberWindow._save_window_titles())
+        user32 = ctypes.windll.user32
+        WM_GETTEXT = 0x000D
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND,
+                                       ctypes.wintypes.LPARAM)
+        out: List[Tuple[int, str, str, Tuple[int, int, int, int]]] = []
+
+        def _on_child(child, _lparam):  # noqa: ANN001 - сигнатура Win32
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(child, cls_buf, 256)
+            text_buf = ctypes.create_unicode_buffer(1024)
+            user32.SendMessageW(child, WM_GETTEXT, 1024, text_buf)
+            rect = ctypes.wintypes.RECT()
+            user32.GetWindowRect(child, ctypes.byref(rect))
+            out.append((child, cls_buf.value, text_buf.value,
+                        (rect.left, rect.top, rect.right, rect.bottom)))
+            return True
+
+        try:
+            user32.EnumChildWindows(hwnd, proc_type(_on_child), 0)
+        except Exception:  # noqa: BLE001 - окно могло закрыться
+            return []
+        return out
 
     @staticmethod
-    def _activate_dialog(window) -> None:
-        """Вывести окно диалога на передний план (клавиши должны идти в него)."""
-        try:
-            title = window.title
-        except Exception:  # noqa: BLE001 - окно закрылось при чтении
-            dbg_read("_activate_dialog: окно уже недоступно")
-            return
-        try:
-            window.activate()
-        except Exception:  # noqa: BLE001 - Windows может запретить поднятие окна
-            dbg_read("_activate_dialog: activate() не сработал для %r, клик по заголовку",
-                     title)
-            try:
-                pyautogui.click(window.left + max(window.width // 2, 1), window.top + 10)
-            except Exception:  # noqa: BLE001 - окно могло закрыться
-                dbg_read("_activate_dialog: окно %r уже недоступно", title)
-        time.sleep(cfg.CLICK_SETTLE_DELAY)
+    def _read_save_dialog_name(window) -> str:
+        """Прочитать имя сохраняемого файла из окна сохранения через Win32.
+
+        На части систем Ctrl+C в окне сохранения не кладёт имя в буфер
+        обмена, поэтому имя читается напрямую из дочернего Edit-контрола
+        окна сообщением WM_GETTEXT (работает и из другого процесса).
+
+        Среди Edit-контролов берётся поле имени: оно всегда непустое
+        (окно предлагает имя) и расположено ниже строки поиска.
+
+        Args:
+            window: окно сохранения (pygetwindow-объект с атрибутом _hWnd).
+
+        Returns:
+            Имя файла (как его предлагает окно, без расширения) либо "",
+            если прочитать не удалось.
+        """
+        hwnd = getattr(window, "_hWnd", None)
+        if not hwnd:
+            return ""
+        edits = [(child, text, rect) for child, cls, text, rect
+                 in ViberWindow._dialog_controls(hwnd)
+                 if cls == "Edit" and text]
+        if not edits:
+            return ""
+        # поле имени — самое нижнее из заполненных (строка поиска выше)
+        _child, name, _rect = max(edits, key=lambda e: e[2][1])
+        dbg_read("_read_save_dialog_name: имя из Edit-контрола окна %r", name)
+        return name
+
+    @staticmethod
+    def _set_save_dialog_path(window, target: str) -> bool:
+        """Вписать полный путь сохранения в поле имени окна (Win32).
+
+        Окно сохранения решает, куда писать файл, по своему внутреннему
+        состоянию: один лишь WM_SETTEXT меняет текст контрола, но окно его
+        игнорирует (проверено: файл уходил в «Документы»). Поэтому после
+        WM_SETTEXT досылается нотификация WM_COMMAND/EN_CHANGE — окно
+        перечитывает поле и принимает путь (проверено: файл лёг в цель).
+
+        Клавиатура не используется: фокус внутри окна сохранения не
+        гарантирован (окно может быть неактивным, ввод уходит не туда).
+
+        Args:
+            window: окно сохранения (pygetwindow-объект с _hWnd).
+            target: полный путь файла (папка + имя); расширение окно
+                добавит само по своему типу файла (JPG/PNG у фото).
+
+        Returns:
+            True — путь принят окном (поле содержит target).
+        """
+        hwnd = getattr(window, "_hWnd", None)
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        WM_SETTEXT = 0x000C
+        WM_GETTEXT = 0x000D
+        WM_COMMAND = 0x0111
+        EN_CHANGE = 0x0300
+        CBN_EDITCHANGE = 5
+
+        controls = ViberWindow._dialog_controls(hwnd)
+        edits = [(child, text, rect) for child, cls, text, rect in controls
+                 if cls == "Edit" and text]
+        if not edits:
+            dbg_read("_set_save_dialog_path: поле имени не найдено")
+            return False
+        edit_hwnd, _text, _rect = max(edits, key=lambda e: e[2][1])
+
+        # ComboBox этого же поля (его нотификацию окно тоже ждёт)
+        combo_hwnd = None
+        edit_top = _rect[1]
+        for child, cls, text, rect in controls:
+            if cls == "ComboBox" and text and abs(rect[1] - edit_top) < 10:
+                combo_hwnd = child
+                break
+
+        user32.SendMessageW(edit_hwnd, WM_SETTEXT, len(target) + 1, target)
+        time.sleep(cfg.SEND_KEY_DELAY)
+        # окно перечитывает поле только по нотификации об изменении текста
+        parent = user32.GetParent(edit_hwnd) or hwnd
+        user32.SendMessageW(parent, WM_COMMAND,
+                            (EN_CHANGE << 16) |
+                            (user32.GetDlgCtrlID(edit_hwnd) & 0xFFFF),
+                            edit_hwnd)
+        if combo_hwnd is not None:
+            user32.SendMessageW(parent, WM_COMMAND,
+                                (CBN_EDITCHANGE << 16) |
+                                (user32.GetDlgCtrlID(combo_hwnd) & 0xFFFF),
+                                combo_hwnd)
+        time.sleep(cfg.SEND_KEY_DELAY)
+
+        back = ctypes.create_unicode_buffer(1024)
+        user32.SendMessageW(edit_hwnd, WM_GETTEXT, 1024, back)
+        if back.value != target:
+            log_failure(
+                logger, "ViberWindow._set_save_dialog_path", "save_path_not_set",
+                "полный путь %r не вписался в поле имени окна сохранения "
+                "(в поле осталось %r)", target, back.value,
+            )
+            return False
+        dbg_read("_set_save_dialog_path: путь %r принят окном", target)
+        return True
+
+    @staticmethod
+    def _click_dialog_button(window, *names: str) -> bool:
+        """Кликнуть кнопку окна сохранения/подтверждения по её тексту.
+
+        Текст кнопки может содержать символ mnemonic («Со&хранить»,
+        «&Да») — перед сравнением он отбрасывается. Клик идёт по
+        прямоугольнику кнопки (GetWindowRect), поэтому фокус и активность
+        окна не важны: мышь работает всегда.
+
+        Args:
+            window: окно (pygetwindow-объект с _hWnd).
+            *names: возможные подписи кнопки (рус./англ.).
+
+        Returns:
+            True — кнопка найдена и по ней кликнули.
+        """
+        hwnd = getattr(window, "_hWnd", None)
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        wanted = {name.lower() for name in names}
+        for child, cls, text, rect in ViberWindow._dialog_controls(hwnd):
+            if cls != "Button":
+                continue
+            normalized = text.replace("&", "").strip().lower()
+            if normalized in wanted:
+                cx = (rect[0] + rect[2]) // 2
+                cy = (rect[1] + rect[3]) // 2
+                dbg_read("_click_dialog_button: кнопка %r -> клик (%d, %d)",
+                         text, cx, cy)
+                pyautogui.click(cx, cy)
+                return True
+        dbg_read("_click_dialog_button: кнопка %s не найдена в окне %r",
+                 "/".join(names), getattr(window, "title", "?"))
+        return False
 
     @retry_forever
     def _save_file_via_dialog(self, known_paths: Sequence[str] = ()) -> str:
         """Сохранить файл через окно Windows, вызванное пунктом «Сохранить как».
 
         Алгоритм:
-            0) создаём SAVE_FOLDER (если её нет — окно сохранения не найдёт     -> выключаю, папка 100% будет
-               путь) и закрываем забытые окна прошлой попытки;
+            0) берём SAVE_FOLDER (папка создаётся заранее, при настройке
+               среды — окно сохранения всегда найдёт путь);
             1) ждём появления окна сохранения (константа SAVE_DIALOG_WAIT);
-            2) копируем из выделенного в нём поля имени файла его содержимое
-               (Ctrl+C) — это и есть имя сохраняемого файла без расширения;
+            2) читаем имя сохраняемого файла из поля окна: напрямую через
+               Win32 WM_GETTEXT (см. _read_save_dialog_name — Ctrl+C на
+               части систем не кладёт имя в буфер), запасной способ —
+               Ctrl+C по выделенному полю;
             2а) ЕСЛИ ТАКОЕ ИМЯ УЖЕ ЕСТЬ в known_paths — это дубль (то же фото
-               уже сохранялось): окно закрывается Esc и возвращается ранее
-               сохранённый путь, файл повторно не пишется;
+               уже сохранялось): окно закрывается кнопкой «Отмена» и
+               возвращается ранее сохранённый путь, файл повторно не пишется;
             3) делаем снимок папок SAVE_FOLDER + SAVE_FALLBACK_FOLDERS — по нему
                _resolve_saved_file отличит появившийся файл от существовавшего
                (по дате файла нельзя: Viber записывает ему дату из медиа);
-            4) программно нажимаем Enter (сохранить);
+            4) вписываем полный путь SAVE_FOLDER/имя в поле имени окна
+               (см. _set_save_dialog_path: WM_SETTEXT + нотификация — окно
+               помнит «Документы» и путь надо задать явно) и кликаем кнопку
+               «Сохранить» по её прямоугольнику (см. _click_dialog_button);
             5) если файл с таким именем уже есть — подтверждаем замену
-               (см. _confirm_save_replace: Влево, затем Enter);
+               (см. _confirm_save_replace: клик по кнопке «Да»);
             6) возвращаем полный путь к файлу (см. _resolve_saved_file).
+
+        Клавиатура в этом потоке не используется: фокус внутри окна
+        сохранения не гарантирован (ввод уходит в другое окно). Работают
+        только Win32-сообщения (чтение/запись поля) и клики мышью по
+        прямоугольникам кнопок.
 
         Args:
             known_paths: пути, уже сохранённые для этого же сообщения —
@@ -2120,15 +2294,6 @@ class ViberWindow:
             либо "", если файл сохранить/найти не удалось.
         """
         folder = cfg.SAVE_FOLDER
-        # try:
-        #     folder.mkdir(parents=True, exist_ok=True)
-        # except OSError as exc:
-        #     log_failure(logger, "ViberWindow._save_file_via_dialog",
-        #                 "save_folder_create_failed",
-        #                 "не удалось создать папку сохранения %s: %s",
-        #                 folder, exc, exc=exc)
-
-        self._close_save_windows()                # остатки прошлой попытки
 
         # ждём появления окна сохранения; если окно уже найдено по заголовку,
         # ожидание обрывается раньше SAVE_DIALOG_WAIT
@@ -2140,31 +2305,44 @@ class ViberWindow:
                 break
             time.sleep(0.2)
         if window is None:
-            # заголовок мог не совпасть с SAVE_DIALOG_TITLES — работаем как
-            # раньше (окно и так перехватило фокус), но помечаем в отладке
-            dbg_read("_save_file_via_dialog: окно сохранения не найдено по заголовку "
-                     "за %.0f с (открытые окна: %s)",
-                     cfg.SAVE_DIALOG_WAIT, self._save_window_titles())
-        else:
-            time.sleep(cfg.SEND_KEY_DELAY)  # поле имени заполняется не мгновенно
+            # без найденного окна им управлять нечем (кнопки — по координатам
+            # окна): логируем и закрываем на всякий случай Esc, сохранение
+            # повторится в следующем цикле
+            log_failure(
+                logger, "ViberWindow._save_file_via_dialog", "save_window_missing",
+                "окно сохранения не найдено по заголовку за %.0f с — "
+                "открытые окна: %s",
+                cfg.SAVE_DIALOG_WAIT, self._save_window_titles(),
+            )
+            ScreenAnalyzer.press_key("esc")
+            time.sleep(cfg.PAUSE_AFTER_CLOSE_MENU)
+            return ""
+        time.sleep(cfg.SEND_KEY_DELAY)  # поле имени заполняется не мгновенно
 
-        # имя файла: Ctrl+C по выделенному полю; повтор, если поле не успело
-        # заполниться; "" — не скопировалось
-        file_name = ""
-        for _attempt in (1, 2):
-            ScreenAnalyzer.press_key("ctrl+c")        # имя файла (поле выделено)
-            time.sleep(cfg.SEND_KEY_DELAY)
-            file_name = ScreenAnalyzer.get_clipboard_text().strip()  # "" — не скопировалось
-            if file_name:
-                break
-            time.sleep(0.5)
+        # имя файла: напрямую из Edit-контрола окна (Win32 WM_GETTEXT) —
+        # Ctrl+C на части систем не кладёт имя в буфер; запасной способ —
+        # Ctrl+C по выделенному полю; "" — прочитать не удалось
+        file_name = self._read_save_dialog_name(window).strip()
+        if not file_name:
+            for _attempt in (1, 2):
+                ScreenAnalyzer.press_key("ctrl+c")        # имя файла (поле выделено)
+                time.sleep(cfg.SEND_KEY_DELAY)
+                file_name = ScreenAnalyzer.get_clipboard_text().strip()  # "" — не скопировалось
+                if file_name:
+                    break
+                time.sleep(0.5)
         if file_name == "":
             log_failure(
                 logger, "ViberWindow._save_file_via_dialog", "name_not_copied",
-                "имя файла из окна сохранения не скопировалось (Ctrl+C) — "
+                "имя файла из окна сохранения не прочиталось (Win32 и Ctrl+C) — "
                 "открытые окна сохранения: %s",
                 self._save_window_titles(),
             )
+            # окно закрываем: без имени файл нельзя отличить от чужого и
+            # нельзя вернуть — сохранение повторится в следующем цикле
+            self._click_dialog_button(window, "Отмена", "Cancel")
+            time.sleep(cfg.PAUSE_AFTER_CLOSE_MENU)
+            return ""
         dbg_read("_save_file_via_dialog: имя из окна сохранения %r (папка %s)",
                  file_name, folder)
 
@@ -2174,41 +2352,34 @@ class ViberWindow:
         if duplicate:
             dbg_read("_save_file_via_dialog: имя %r уже сохранено (%s) — дубль, "
                      "окно закрыто", file_name, duplicate)
-            ScreenAnalyzer.press_key("esc")
+            self._click_dialog_button(window, "Отмена", "Cancel")
             time.sleep(cfg.PAUSE_AFTER_CLOSE_MENU)
-            self._close_save_windows()  # подстраховка: окно могло не закрыться
             return duplicate
 
-        # if file_name:
-        #     # поле имени всё ещё в фокусе (именно из него копировали) —
-        #     # заменяем содержимое на полный путь, чтобы файл попал в SAVE_FOLDER
-        #     target = str(folder / file_name)
-        #     ScreenAnalyzer.press_key("ctrl+a")
-        #     time.sleep(cfg.SEND_KEY_DELAY)
-        #     ScreenAnalyzer.type_text_clipboard(target)
-        #     time.sleep(cfg.SEND_KEY_DELAY)
-        #     # проверяем, что путь действительно лёг в поле имени: копируем
-        #     # содержимое поля обратно и сверяем (если фокус был не в нём,
-        #     # Ctrl+C вернёт прежнее содержимое буфера)
-        #     ScreenAnalyzer.press_key("ctrl+c")
-        #     time.sleep(max(cfg.SEND_KEY_DELAY, 0.2))
-        #     typed_back = ScreenAnalyzer.get_clipboard_text().strip()
-        #     dbg_read("_save_file_via_dialog: в поле имени %r (ожидалось %r)",
-        #              typed_back, target)
-        #     if typed_back != target:
-        #         log_failure(
-        #             logger, "ViberWindow._save_file_via_dialog", "save_path_not_set",
-        #             "полный путь %r не вписался в поле имени окна сохранения "
-        #             "(в поле оказалось %r) — файл сохранится в папку, выбранную "
-        #             "самим окном", target, typed_back,
-        #         )
-
-        # снимок папок ДО Enter: по нему _resolve_saved_file отличит появившийся
-        # файл от существовавшего (дата файла для этого непригодна — Viber
-        # записывает ему дату из медиа)
+        # снимок папок ДО сохранения: по нему _resolve_saved_file отличит
+        # появившийся файл от существовавшего (дата файла для этого
+        # непригодна — Viber записывает ему дату из медиа)
         baseline = self._snapshot_folders(
             [cfg.SAVE_FOLDER, *cfg.SAVE_FALLBACK_FOLDERS])
-        ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter = сохранить
+
+        # полный путь в поле имени: окно открывается в «Документах», а файл
+        # обязан попасть в SAVE_FOLDER; затем — кнопка «Сохранить» мышью
+        target = str(folder / file_name)
+        if not self._set_save_dialog_path(window, target):
+            self._click_dialog_button(window, "Отмена", "Cancel")
+            time.sleep(cfg.PAUSE_AFTER_CLOSE_MENU)
+            return ""
+        if not self._click_dialog_button(window, "Сохранить", "Save"):
+            log_failure(
+                logger, "ViberWindow._save_file_via_dialog", "save_button_missing",
+                "кнопка «Сохранить» не найдена в окне сохранения %r — "
+                "открытые окна: %s",
+                getattr(window, "title", "?"), self._save_window_titles(),
+            )
+            self._click_dialog_button(window, "Отмена", "Cancel")
+            time.sleep(cfg.PAUSE_AFTER_CLOSE_MENU)
+            return ""
+
         self._confirm_save_replace()              # вдруг файл уже существует
         return self._resolve_saved_file(file_name, baseline)
 
@@ -2282,10 +2453,10 @@ class ViberWindow:
 
         В течение SAVE_CONFIRM_WAIT секунд проверяем, не появилось ли окно
         подтверждения (по заголовку из SAVE_CONFIRM_TITLES); если появилось —
-        выводим его на передний план, нажимаем Влево (переключение на «Да»)
-        и Enter, после чего ждём закрытия окна: пока оно открыто, файл не
-        записан. Окно не закрылось — повторяем ещё раз (фокус мог вернуться
-        к кнопкам), затем фиксируем сбой в логе.
+        кликаем кнопку «Да» по её прямоугольнику (см. _click_dialog_button:
+        фокус и активность окна не гарантированы, поэтому только мышь) и
+        ждём закрытия окна: пока оно открыто, файл не записан. Окно не
+        закрылось — повторяем ещё раз, затем фиксируем сбой в логе.
         """
         deadline = time.time() + cfg.SAVE_CONFIRM_WAIT
         while True:
@@ -2299,11 +2470,17 @@ class ViberWindow:
                     break
             if window is not None:
                 dbg_read("_confirm_save_replace: окно подтверждения найдено (%s)", title)
-                self._activate_dialog(window)
                 for attempt in range(1, 4):
-                    ScreenAnalyzer.press_key("left")       # Влево -> «Да»
-                    time.sleep(cfg.SEND_KEY_DELAY)
-                    ScreenAnalyzer.press_key(cfg.SUBMIT_KEY)  # Enter
+                    if not self._click_dialog_button(window, "Да", "Yes",
+                                                    "Заменить", "Replace"):
+                        log_failure(
+                            logger, "ViberWindow._confirm_save_replace",
+                            "save_confirm_no_button",
+                            "кнопка «Да» не найдена в окне подтверждения %r — "
+                            "замена не подтверждена, файл, вероятно, не записан",
+                            title,
+                        )
+                        return
                     # окно обязано закрыться — иначе файл не записан
                     gone_by = time.monotonic() + 1.5
                     while time.monotonic() < gone_by:
@@ -2314,140 +2491,15 @@ class ViberWindow:
                         time.sleep(0.2)
                     dbg_read("_confirm_save_replace: окно %r всё ещё открыто "
                              "(попытка %d)", title, attempt)
-                    self._activate_dialog(window)
                 log_failure(
                     logger, "ViberWindow._confirm_save_replace", "save_confirm_stuck",
-                    "окно подтверждения %r не закрывается после 3 нажатий "
-                    "Влево+Enter — файл, вероятно, не записан", title,
+                    "окно подтверждения %r не закрывается после 3 кликов "
+                    "по кнопке «Да» — файл, вероятно, не записан", title,
                 )
                 return
             if time.time() >= deadline:
                 return  # окна подтверждения не было — файл уникален
             time.sleep(0.2)
-
-    def _resolve_saved_file_old(self, file_name: str,
-                            baseline: dict[str, float]) -> str:
-        """Путь файла, который только что сохранили в SAVE_FOLDER.
-
-        Имя из окна сохранения может прийти БЕЗ расширения (в буфер обмена
-        копируется имя, а файл записывается с расширением), поэтому файл
-        ищем и по полному имени, и по имени без расширения (path.stem).
-
-        Запись файла на диск не мгновенна, поэтому папка сканируется до
-        SAVE_RESOLVE_WAIT секунд, пока не появится файл, изменившийся
-        относительно baseline (снимок папки ДО нажатия Enter): появился
-        новый либо перезаписан старый — это и есть сохранённый файл, даже
-        если имя из диалога немного не совпало.
-
-        Если за это время в SAVE_FOLDER ничего не появилось, файл ищется по
-        имени в папках SAVE_FALLBACK_FOLDERS (окно сохранения Windows помнит
-        свою папку и могло сохранить не туда) — находка фиксируется в логе
-        как внештатная ситуация.
-
-        Args:
-            file_name: имя из окна сохранения (может быть без расширения).
-            baseline: снимок папки до Enter (см. _snapshot_folders).
-
-        Returns:
-            Путь к СУЩЕСТВУЮЩЕМУ файлу либо "". Фантомный путь («файла ещё
-            нет на диске — путь как есть») больше не возвращается: его не
-            находил бы get_messages, и сообщение уезжало бы на сервер
-            текстом с путём вместо файла.
-        """
-        folder = cfg.SAVE_FOLDER
-        if not folder.is_dir():
-            dbg_read("_resolve_saved_file: папка сохранения не найдена: %s "
-                     "(имя из диалога: %r)", folder, file_name)
-            log_failure(logger, "ViberWindow._resolve_saved_file",
-                        "save_folder_missing",
-                        "папка сохранения не найдена: %s (имя из диалога: %r)",
-                        folder, file_name)
-            return ""
-
-        wanted = file_name.strip().lower()
-        # Контекст входа: что ждём, откуда стартуем, сколько ждать.
-        # В baseline — снимок папки ДО Enter (см. _snapshot_folders).
-        base_newest = sorted(baseline.items(), key=lambda kv: kv[1],
-                             reverse=True)[:3]
-        dbg_read("_resolve_saved_file: старт — имя из диалога: %r "
-                 "(wanted: %r), папка: %s, файлов в baseline: %d "
-                 "(самые свежие до Enter: [%s]), таймаут: %.0f с",
-                 file_name, wanted, folder, len(baseline),
-                 ", ".join(f"{Path(k).name} ({datetime.fromtimestamp(v):%H:%M:%S})"
-                           for k, v in base_newest) or "пуста",
-                 cfg.SAVE_RESOLVE_WAIT)
-
-        deadline = time.monotonic() + cfg.SAVE_RESOLVE_WAIT
-        seen_names: set = set()       # уже отмеченные изменившиеся файлы
-        next_progress = 0.0           # момент следующего «тихого» скана
-        first_scan = True
-        while True:
-            matches: List[Path] = []  # изменившиеся и совпавшие с именем
-            changed: List[Path] = []  # все изменившиеся после baseline
-            total = 0                 # файлов в папке сейчас
-            for path in folder.iterdir():
-                if not path.is_file():
-                    continue
-                total += 1
-                if baseline.get(str(path), -1.0) == path.stat().st_mtime:
-                    continue  # файл не менялся — не тот, что сохраняли
-                changed.append(path)
-                if wanted and (path.name.lower() == wanted
-                               or path.stem.lower() == wanted):
-                    matches.append(path)
-
-            # Логируем: первый скан всегда, далее — при появлении каждого
-            # нового изменившегося файла и в остальное раз в 2 с
-            # (иначе 75 строк за таймаут засорят лог).
-            new_names = {p.name for p in changed} - seen_names
-            if first_scan or new_names or time.monotonic() >= next_progress:
-                dbg_read("_resolve_saved_file: скан — файлов в папке: %d, "
-                         "изменений относительно baseline: %d, совпадений "
-                         "с именем: %d%s",
-                         total, len(changed), len(matches),
-                         f"; новые: {sorted(new_names)}" if new_names else "")
-                seen_names.update(p.name for p in changed)
-                next_progress = time.monotonic() + 2.0
-                first_scan = False
-
-            pool = matches or changed
-            if pool:
-                # при нескольких — самый свежий (только что записанный)
-                best = max(pool, key=lambda p: p.stat().st_mtime)
-                dbg_read("_resolve_saved_file: найден — %s (mtime %s, "
-                         "источник: %s, совпадений с именем: %d, "
-                         "изменений всего: %d)",
-                         best, datetime.fromtimestamp(best.stat().st_mtime),
-                         "имя из диалога" if matches else "свежий изменённый",
-                         len(matches), len(changed))
-                return str(best)
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.2)
-
-        dbg_read("_resolve_saved_file: таймаут %.0f с — в %s новых файлов нет "
-                 "(имя из диалога: %r, wanted: %r); ищем по имени в "
-                 "SAVE_FALLBACK_FOLDERS",
-                 cfg.SAVE_RESOLVE_WAIT, folder, file_name, wanted)
-        found = self._find_saved_elsewhere(wanted)
-        if found:
-            dbg_read("_resolve_saved_file: найден вне папки сохранения: %s",
-                     found)
-            return found
-        dbg_read("_resolve_saved_file: не найден ни в %s, ни в "
-                 "fallback-папках (имя из диалога: %r)",
-                 folder, file_name)
-
-        log_failure(
-            logger, "ViberWindow._resolve_saved_file", "saved_file_missing",
-            "сохранённый файл не найден в %s за %.0f с (имя из диалога: %r); "
-            "файлов в папке: %d, самые свежие: [%s]; изменений относительно "
-            "снимка: %d; открытые окна сохранения: %s",
-            folder, cfg.SAVE_RESOLVE_WAIT, file_name,
-            *self._folder_digest(folder, baseline),
-            self._save_window_titles(),
-        )
-        return ""
 
     def _resolve_saved_file(self, file_name: str,
                                 baseline: dict[str, float]) -> str:
@@ -2868,7 +2920,7 @@ class ViberWindow:
 if __name__ == "__main__":
     pyautogui.FAILSAFE = False
     logger.setLevel(logging.DEBUG)
-    TEST = 3.1
+    TEST = 3
 
     if TEST == 0:   #тест координат скрина экрана
         viber = ViberWindow()
